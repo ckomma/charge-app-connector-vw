@@ -555,6 +555,7 @@ class HealthData:
 
 
 class VolkswagenReader:
+    CLIMATE_TILE_LABELS = ("Vorklimatisierung.", "Air conditioning.", "Climate control.")
     CLIMATE_SETTINGS_LABELS = ("Einstellungen", "Settings")
     BATTERY_CLIMATE_SWITCH = "ClimatisationWithoutExternalPowerEnabled"
     BATTERY_CLIMATE_SAVE = "climatisationSettingsTrailing"
@@ -3548,12 +3549,34 @@ class VolkswagenReader:
                 self.tap_climate_control(panel, "/cta_start")
             else:
                 self.tap_climate_control(panel, "/cta_stop")
+
+            reopened = False
+            expected_air = desired and with_climatisation
+
+            def confirmed(root: ET.Element) -> bool:
+                nonlocal reopened
+                window = self.climate_function_active(root, "window_heating")
+                air = self.climate_function_active(root, "air_conditioning")
+                if window is desired and air is expected_air:
+                    return True
+                if (reopened or window is not None or air is not None
+                        or self.resource_nodes(root, "/design_bottom_sheet")):
+                    return False
+                # Some app layouts close the dialog after Start or Stop. The
+                # overview tile describes air conditioning only, so reopen the
+                # dialog for readback without resending the vehicle command.
+                try:
+                    self.range_tile_center(root)
+                    x, y = self.described_node_center_any(root, self.CLIMATE_TILE_LABELS)
+                except RuntimeError:
+                    return False
+                reopened = True
+                self.shell("input", "tap", str(x), str(y))
+                return False
+
             self.wait_for_climate_ui(
                 "vw-window-heating-result.xml",
-                lambda root: self.climate_function_active(root, "window_heating") is desired
-                and self.climate_function_active(root, "air_conditioning") is (
-                    desired and with_climatisation
-                ),
+                confirmed,
                 "WINDOW_HEATING_UNCONFIRMED",
                 "Volkswagen did not confirm the requested window heating state",
                 timeout=max(self.ui_update_timeout, 45),
@@ -3677,13 +3700,8 @@ class VolkswagenReader:
             time.sleep(0.5)
 
     def open_climate(self, *, require_temperature: bool = True) -> ET.Element:
-        overview = self.open_overview(
-            ("Vorklimatisierung.", "Air conditioning.", "Climate control.")
-        )
-        x, y = self.described_node_center_any(
-            overview,
-            ("Vorklimatisierung.", "Air conditioning.", "Climate control."),
-        )
+        overview = self.open_overview(self.CLIMATE_TILE_LABELS)
+        x, y = self.described_node_center_any(overview, self.CLIMATE_TILE_LABELS)
         self.shell("input", "tap", str(x), str(y))
         deadline = time.monotonic() + self.ui_update_timeout
         while True:

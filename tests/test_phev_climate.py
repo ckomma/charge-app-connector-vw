@@ -91,6 +91,56 @@ class PhevClimateTests(unittest.TestCase):
         self.assertEqual(error.exception.reason, "WINDOW_HEATING_REQUIRES_SHARED_STOP")
         reader.shell.assert_not_called()
 
+    def test_window_heating_reopens_overview_once_for_readback(self):
+        for settings, active, range_label, climate_label in (
+            ("Settings", "Active", "Battery range 20 km", "Climate control. Off. Open details"),
+            ("Einstellungen", "Aktiv", "Batteriereichweite 20 km",
+             "Vorklimatisierung. Aus. Details öffnen"),
+        ):
+            for desired, combined in ((True, False), (True, True), (False, False)):
+                with self.subTest(settings=settings, desired=desired, combined=combined):
+                    description = "Climate control. On. Open details" if combined else climate_label
+                    overview = ET.fromstring(
+                        f'<hierarchy><node content-desc="{range_label}" bounds="[0,0][20,20]"/>'
+                        f'<node content-desc="{description}" bounds="[10,60][30,80]"/></hierarchy>'
+                    )
+                    initial = (
+                        panel(settings, combined, True) if desired
+                        else panel(settings, False, active, "stop")
+                    )
+                    confirmed = (
+                        panel(settings, active if combined else False, active, "stop")
+                        if desired else panel(settings, True, False)
+                    )
+                    reader = reader_for(initial, overview, overview, confirmed)
+
+                    with patch("time.sleep"):
+                        self.assertIs(reader.set_window_heating(desired, combined), desired)
+
+                    self.assertEqual(reader.shell.call_args_list, [
+                        call("input", "tap", "10", "65"),  # Start or Stop
+                        call("input", "tap", "20", "70"),  # climate tile
+                    ])
+
+    def test_overview_air_conditioning_status_alone_does_not_confirm_heating(self):
+        overview = ET.fromstring(
+            '<hierarchy><node content-desc="Battery range 20 km" bounds="[0,0][20,20]"/>'
+            '<node content-desc="Climate control. On. Open details" '
+            'bounds="[10,60][30,80]"/></hierarchy>'
+        )
+        initial = panel("Settings", True, True)
+        reader = reader_for(initial, overview, overview)
+
+        with patch("time.sleep"), patch("vw_app_connector.time.monotonic", side_effect=[0, 1, 46]):
+            with self.assertRaises(TransientEndpointState) as error:
+                reader.set_window_heating(True, with_climatisation=True)
+
+        self.assertEqual(error.exception.reason, "WINDOW_HEATING_UNCONFIRMED")
+        self.assertEqual(reader.shell.call_args_list, [
+            call("input", "tap", "10", "65"),
+            call("input", "tap", "20", "70"),
+        ])
+
     def test_start_dialog_requires_explicit_battery_permission(self):
         for heading in (
             "Activate air conditioning using battery?",

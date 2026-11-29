@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.41
+
+- Reopen the climate dialog once when Volkswagen returns to the vehicle
+  overview after manual window heating starts or stops. Verify window heating
+  and air conditioning in the dialog without resending the command.
+- Verified the return to the overview with German and English Golf 8 PHEV
+  captures. Live confirmation of the updated flow is pending (#38).
+
 ## 0.1.40
 
 - Read and set reduced AC charging on layouts without a target SoC slider.
