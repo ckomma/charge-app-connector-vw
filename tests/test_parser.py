@@ -1320,6 +1320,91 @@ class ParserTests(unittest.TestCase):
             ),
         )
 
+    def test_reduced_ac_without_target_soc_reads_and_verifies_save(self):
+        def settings(label, save_label, checked, *, dirty=False):
+            save = (
+                f'<node resource-id="com.volkswagen.weconnect:id/vwd_save_button" '
+                f'text="{save_label}" bounds="[800,0][1000,100]"/>'
+                if dirty else ""
+            )
+            return ET.fromstring(
+                f'<hierarchy><node bounds="[0,0][1080,2400]">{save}'
+                f'<node text="{label}" bounds="[50,500][700,560]"/>'
+                f'<node checkable="true" clickable="true" checked="{checked}" '
+                f'bounds="[880,470][1030,590]"/></node></hierarchy>'
+            )
+
+        for label, save_label in (
+            ("Reduced AC charging current", "Save"),
+            ("Reduzierter AC-Ladestrom", "Speichern"),
+        ):
+            for before, after in (("true", "false"), ("false", "true")):
+                with self.subTest(label=label, desired=after):
+                    initial = settings(label, save_label, before)
+                    dirty = settings(label, save_label, after, dirty=True)
+                    persisted = settings(label, save_label, after)
+                    reader = object.__new__(VolkswagenReader)
+                    reader.screen_session = nullcontext
+                    reader.launch = Mock()
+                    reader.open_overview = Mock()
+                    reader.find_overview_element = Mock(return_value=(None, (100, 200)))
+                    reader.shell = Mock()
+                    reader.ui_update_timeout = 0
+                    reader.detail_wait = 0
+                    reader.dump_ui_with_overlay_recovery = Mock(return_value=initial)
+
+                    with patch("time.sleep"):
+                        result = reader.get_charging_settings()
+                        self.assertIs(result.reducedAc, before == "true")
+                        self.assertIsNone(result.targetSoc)
+                        taps = [
+                            action for action in reader.shell.call_args_list
+                            if action.args[:2] == ("input", "tap")
+                        ]
+                        self.assertEqual(taps, [call("input", "tap", "100", "200")])
+                        reader.shell.reset_mock()
+
+                        reader.dump_ui_with_overlay_recovery.side_effect = [
+                            initial, dirty, persisted,
+                        ]
+                        reader.dump_ui = Mock(return_value=dirty)
+                        result = reader.set_charging_option("reduced-ac", after == "true")
+                        self.assertIs(result.reducedAc, after == "true")
+                        self.assertEqual(reader.shell.call_args_list, [
+                            call("input", "tap", "100", "200"),
+                            call("input", "tap", "955", "530"),
+                            call("input", "tap", "900", "50"),
+                            call("input", "tap", "100", "200"),
+                        ])
+
+                        reader.dump_ui_with_overlay_recovery.side_effect = [initial]
+                        reader.shell.reset_mock()
+                        result = reader.set_charging_option("reduced-ac", before == "true")
+                        self.assertIs(result.reducedAc, before == "true")
+                        reader.shell.assert_called_once_with("input", "tap", "100", "200")
+
+                        reader.dump_ui_with_overlay_recovery.side_effect = [
+                            initial, dirty, initial,
+                        ]
+                        with self.assertRaisesRegex(RuntimeError, "setting was not saved"):
+                            reader.set_charging_option("reduced-ac", after == "true")
+
+    def test_charging_settings_without_target_soc_preserves_charge_cache(self):
+        state = object.__new__(AppState)
+        state.reader = Mock()
+        state.reader.get_charging_settings.return_value = ChargingSettingsData(
+            reducedAc=False
+        )
+        state.charge = SimpleNamespace(
+            lock=threading.Lock(), value=VehicleData(targetSoc=80), patch_value=Mock(),
+        )
+
+        result = state._action("charging/settings", {})
+
+        self.assertIs(result.reducedAc, False)
+        self.assertIsNone(result.targetSoc)
+        self.assertEqual(state.charge.patch_value.call_args.args[0].targetSoc, 80)
+
     def test_target_soc_action_patches_charge_cache(self):
         state = object.__new__(AppState)
         state.reader = Mock()

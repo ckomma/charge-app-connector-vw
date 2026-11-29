@@ -4172,13 +4172,21 @@ class VolkswagenReader:
         )
 
     def wait_for_settings_values(
-        self, remote_name: str, minimum: int = 1
+        self, remote_name: str, minimum: int = 1, *, allow_reduced_ac: bool = False
     ) -> ET.Element:
         deadline = time.monotonic() + self.ui_update_timeout
         while True:
             root = self.dump_ui_with_overlay_recovery(remote_name)
             if len(self.setting_values(root)) >= minimum:
                 return root
+            if allow_reduced_ac:
+                # Some PHEVs expose the AC switch without a target SoC slider.
+                try:
+                    self.checked_node_near_labels(root, self.REDUCED_AC_LABELS)
+                except RuntimeError:
+                    pass
+                else:
+                    return root
             if time.monotonic() >= deadline:
                 raise RuntimeError("Volkswagen charging settings did not finish loading")
             time.sleep(0.5)
@@ -4226,7 +4234,9 @@ class VolkswagenReader:
                     )
         raise RuntimeError("Volkswagen overview element not found")
 
-    def open_charging_settings(self, *, require_charging_values: bool = True) -> ET.Element:
+    def open_charging_settings(
+        self, *, require_charging_values: bool = True, allow_reduced_ac: bool = False
+    ) -> ET.Element:
         overview = self.open_overview()
         _overview, (x, y) = self.find_overview_element(
             overview,
@@ -4240,7 +4250,9 @@ class VolkswagenReader:
         )
         self.shell("input", "tap", str(x), str(y))
         if require_charging_values:
-            return self.wait_for_settings_values("vw-charging-settings.xml")
+            return self.wait_for_settings_values(
+                "vw-charging-settings.xml", allow_reduced_ac=allow_reduced_ac
+            )
         # Software information also applies to vehicles without charging
         # controls. Wait for actual vehicle-setting content, not EV values.
         deadline = time.monotonic() + self.ui_update_timeout
@@ -4436,7 +4448,7 @@ class VolkswagenReader:
     def get_charging_settings(self) -> ChargingSettingsData:
         with self.screen_session():
             self.launch()
-            root = self.open_charging_settings()
+            root = self.open_charging_settings(allow_reduced_ac=True)
             result = self.read_charging_settings(root)
             for attribute, labels in (
                 ("batteryCare", self.BATTERY_CARE_LABELS),
@@ -4467,9 +4479,10 @@ class VolkswagenReader:
         if option not in specs:
             raise KeyError(option)
         attribute, labels = specs[option]
+        reduced_ac = option == "reduced-ac"
         with self.screen_session():
             self.launch()
-            root = self.open_charging_settings()
+            root = self.open_charging_settings(allow_reduced_ac=reduced_ac)
             result = self.read_charging_settings(root)
             root, switch = self.checked_option_with_scroll(
                 root, labels, "vw-charging-option-scroll.xml"
@@ -4488,6 +4501,15 @@ class VolkswagenReader:
                     "vw-charging-option-verify.xml", labels, desired
                 )
                 self.save_settings(root)
+                if reduced_ac:
+                    saved = self.open_charging_settings(allow_reduced_ac=True)
+                    _, switch = self.checked_option_with_scroll(
+                        saved, labels, "vw-reduced-ac-saved-scroll.xml"
+                    )
+                    if (switch.attrib.get("checked") == "true") != desired:
+                        raise RuntimeError(
+                            "Volkswagen reduced AC charging setting was not saved"
+                        )
             setattr(result, attribute, desired)
             return result
 
@@ -6554,7 +6576,11 @@ class AppState:
             self.charge.patch_value(
                 replace(
                     current,
-                    targetSoc=settings.targetSoc,
+                    targetSoc=(
+                        settings.targetSoc
+                        if settings.targetSoc is not None
+                        else current.targetSoc
+                    ),
                     capabilities=capabilities,
                 )
             )
