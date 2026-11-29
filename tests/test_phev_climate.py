@@ -1,0 +1,189 @@
+import threading
+import unittest
+import xml.etree.ElementTree as ET
+from contextlib import nullcontext
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch
+
+from vw_app_connector import AppState, DetailData, TransientEndpointState, VolkswagenReader
+
+
+def panel(settings, air, window, action="start"):
+    def function(name, state, row):
+        if isinstance(state, bool):
+            return (
+                f'<node resource-id="vw:id/{name}_toggle" clickable="true" '
+                f'checked="{str(state).lower()}" bounds="[20,{row}][40,{row + 10}]"/>'
+            )
+        return (
+            f'<node resource-id="vw:id/{name}_description" text="{state}" '
+            f'bounds="[20,{row}][40,{row + 10}]"/>'
+        )
+
+    return ET.fromstring(
+        f'<hierarchy><node resource-id="vw:id/window_heating_title" bounds="[0,20][20,30]"/>'
+        f'{function("air_conditioning", air, 0)}{function("window_heating", window, 20)}'
+        f'<node text="{settings}" bounds="[0,40][20,50]"/>'
+        f'<node resource-id="vw:id/cta_{action}" clickable="true" bounds="[0,60][20,70]"/>'
+        '</hierarchy>'
+    )
+
+
+def battery_settings(enabled, save_label=""):
+    return ET.fromstring(
+        '<hierarchy><node resource-id="ClimatisationWithoutExternalPowerEnabled" '
+        f'checkable="true" checked="{str(enabled).lower()}" clickable="true" '
+        'bounds="[20,0][40,10]"/>'
+        + (
+            f'<node resource-id="climatisationSettingsTrailing" text="{save_label}" '
+            'clickable="true" bounds="[40,0][60,10]"/>'
+            if save_label else ""
+        )
+        + '</hierarchy>'
+    )
+
+
+def reader_for(initial, *frames):
+    reader = object.__new__(VolkswagenReader)
+    reader.screen_session = nullcontext
+    reader.launch = Mock()
+    reader.ui_update_timeout = 0
+    reader.detail_wait = 0
+    reader.shell = Mock()
+    reader.open_climate = Mock(return_value=initial)
+    reader.dump_ui_with_overlay_recovery = Mock(side_effect=frames)
+    return reader
+
+
+class PhevClimateTests(unittest.TestCase):
+    def test_manual_start_and_stop_use_observed_activity(self):
+        for settings, active in (("Settings", "Active"), ("Einstellungen", "Aktiv")):
+            with self.subTest(settings=settings):
+                idle = panel(settings, True, False)
+                selected = panel(settings, True, True)
+                window_only = panel(settings, False, True)
+                running = panel(settings, False, active, "stop")
+                reader = reader_for(idle, selected, window_only, running)
+                self.assertIs(reader.climate_function_active(selected, "window_heating"), False)
+                self.assertTrue(reader.set_window_heating(True))
+                self.assertEqual(reader.shell.call_args_list, [
+                    call("input", "tap", "30", "25"),  # window toggle
+                    call("input", "tap", "30", "5"),   # air conditioning toggle
+                    call("input", "tap", "10", "65"),  # Start
+                ])
+                reader = reader_for(running, idle)
+                self.assertFalse(reader.set_window_heating(False))
+                reader.shell.assert_called_once_with("input", "tap", "10", "65")
+
+    def test_combined_start_and_guarded_stop(self):
+        idle = panel("Settings", True, False)
+        selected = panel("Settings", True, True)
+        both = panel("Settings", "Active · 15 min", "Activated", "stop")
+        reader = reader_for(idle, selected, both)
+        self.assertTrue(reader.set_window_heating(True, with_climatisation=True))
+        self.assertEqual(reader.shell.call_args_list, [
+            call("input", "tap", "30", "25"),
+            call("input", "tap", "10", "65"),
+        ])
+        reader = reader_for(both)
+        with self.assertRaises(TransientEndpointState) as error:
+            reader.set_window_heating(False)
+        self.assertEqual(error.exception.reason, "WINDOW_HEATING_REQUIRES_SHARED_STOP")
+        reader.shell.assert_not_called()
+
+    def test_start_dialog_requires_explicit_battery_permission(self):
+        for heading in (
+            "Activate air conditioning using battery?",
+            "Klimatisierung über Batterie aktivieren?",
+        ):
+            with self.subTest(heading=heading), patch("time.sleep"):
+                prompt = ET.fromstring(
+                    f'<hierarchy><node text="{heading}"/><node text="Activate" '
+                    'clickable="true" bounds="[20,80][40,90]"/></hierarchy>'
+                )
+                reader = reader_for(panel("Settings", False, True), prompt)
+                with self.assertRaises(TransientEndpointState) as error:
+                    reader.set_window_heating(True)
+                self.assertEqual(error.exception.reason, "CLIMATE_BATTERY_CONFIRMATION_REQUIRED")
+                reader.shell.assert_called_once_with("input", "tap", "10", "65")
+
+                overview = ET.fromstring(
+                    '<hierarchy><node content-desc="Air conditioning. Off" '
+                    'bounds="[0,0][20,10]"/></hierarchy>'
+                )
+                start = ET.fromstring(
+                    '<hierarchy><node text="Start" bounds="[0,60][20,70]"/></hierarchy>'
+                )
+                reader = reader_for(None, start, prompt)
+                reader.open_overview = Mock(return_value=overview)
+                reader.with_retries = Mock()
+                with self.assertRaises(TransientEndpointState) as error:
+                    reader.set_climater(True)
+                self.assertEqual(error.exception.reason, "CLIMATE_BATTERY_CONFIRMATION_REQUIRED")
+                self.assertEqual(reader.shell.call_count, 2)
+                reader.with_retries.assert_not_called()
+
+    def test_battery_preference_is_saved_then_read_back(self):
+        for settings, save in (("Settings", "Save"), ("Einstellungen", "Speichern")):
+            for desired in (True, False):
+                with self.subTest(settings=settings, desired=desired):
+                    climate = panel(settings, True, False)
+                    before = battery_settings(not desired)
+                    after = battery_settings(desired)
+                    dirty = battery_settings(desired, save)
+                    reader = reader_for(climate, before, dirty, climate, after)
+                    self.assertIs(reader.set_climatisation_from_battery(desired), desired)
+                    self.assertEqual(reader.shell.call_args_list, [
+                        call("input", "tap", "10", "45"),  # Settings
+                        call("input", "tap", "30", "5"),   # preference switch
+                        call("input", "tap", "50", "5"),   # Save
+                        call("input", "tap", "10", "45"),  # reopen Settings
+                    ])
+                    reader = reader_for(climate, before, dirty, climate, before)
+                    with self.assertRaises(TransientEndpointState) as error:
+                        reader.set_climatisation_from_battery(desired)
+                    self.assertEqual(error.exception.reason, "CLIMATE_BATTERY_SAVE_UNCONFIRMED")
+                    reader = reader_for(climate, after)
+                    self.assertIs(reader.set_climatisation_from_battery(desired), desired)
+                    reader.shell.assert_called_once_with("input", "tap", "10", "45")
+
+    def test_new_actions_patch_only_their_observed_state(self):
+        state = object.__new__(AppState)
+        state.reader = Mock()
+        state.reader.set_window_heating.return_value = True
+        state.reader.set_climatisation_from_battery.return_value = False
+        state.details = SimpleNamespace(
+            lock=threading.Lock(),
+            value=DetailData(automaticWindowHeating=True),
+            patch_value=lambda details: details,
+        )
+        window = "climate/window-heating"
+        battery = "climate/option/climatisation-from-battery"
+        self.assertTrue(state.supports_action(window))
+        self.assertTrue(state.is_write_action(battery))
+        result = state._action(window, {"value": ["true"], "withClimatisation": ["true"]})
+        state.reader.set_window_heating.assert_called_once_with(True, True)
+        self.assertIs(result.windowHeatingActive, True)
+        self.assertIs(result.climatisationFromBattery, None)
+        state.details.value = result
+        result = state._action(battery, {"value": ["false"]})
+        state.reader.set_climatisation_from_battery.assert_called_once_with(False)
+        self.assertIs(result.climatisationFromBattery, False)
+        self.assertIs(result.automaticWindowHeating, True)
+        self.assertIs(result.windowHeatingActive, True)
+
+    def test_details_distinguish_manual_heating_and_battery_permission(self):
+        climate = panel("Einstellungen", False, "Aktiv", "stop")
+        reader = reader_for(climate)
+        reader.parse_target_temperature = Mock(return_value=20.0)
+        reader.dump_ui = Mock(return_value=battery_settings(True))
+        reader.open_vehicle_report = Mock(return_value=ET.Element("hierarchy"))
+        reader.parse_vehicle_report = Mock()
+        reader.collect_battery_health = Mock()
+        reader.open_departure_times = Mock(return_value=ET.Element("hierarchy"))
+
+        result = reader._read_details()
+
+        self.assertIs(result.windowHeatingActive, True)
+        self.assertIs(result.climatisationFromBattery, True)
+        self.assertIsNone(result.automaticWindowHeating)

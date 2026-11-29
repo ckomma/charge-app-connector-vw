@@ -431,6 +431,8 @@ class LocationData:
 class DetailData:
     targetTemperatureC: float | None = None
     automaticWindowHeating: bool | None = None
+    windowHeatingActive: bool | None = None
+    climatisationFromBattery: bool | None = None
     climateZoneFrontLeft: bool | None = None
     climateZoneFrontRight: bool | None = None
     odometerKm: int | None = None
@@ -553,6 +555,9 @@ class HealthData:
 
 
 class VolkswagenReader:
+    CLIMATE_SETTINGS_LABELS = ("Einstellungen", "Settings")
+    BATTERY_CLIMATE_SWITCH = "ClimatisationWithoutExternalPowerEnabled"
+    BATTERY_CLIMATE_SAVE = "climatisationSettingsTrailing"
     CAR_LOCATE_LABELS = (
         "Car Locate Button",
         "Find vehicle",
@@ -3359,6 +3364,7 @@ class VolkswagenReader:
                 detail = self.dump_ui_with_overlay_recovery("vw-climate-action.xml")
                 self.raise_for_rate_limit_state(detail)
                 self.raise_for_lockout_state(detail)
+                self.raise_for_climate_battery_prompt(detail)
                 labels = ("Starten", "Start") if desired else ("Stoppen", "Stop")
                 x, y = self.described_node_center_any(detail, labels)
                 self.shell("input", "tap", str(x), str(y))
@@ -3371,6 +3377,7 @@ class VolkswagenReader:
                     detail = self.dump_ui_with_overlay_recovery("vw-climate-action-result.xml")
                     self.raise_for_rate_limit_state(detail)
                     self.raise_for_lockout_state(detail)
+                    self.raise_for_climate_battery_prompt(detail)
                     feedback = "\n".join(self.strings(detail))
                     overview_confirmed = (
                         self.parse_locked(feedback) is not None
@@ -3405,6 +3412,199 @@ class VolkswagenReader:
                 "CLIMATE_ACTION_UNCONFIRMED",
                 "Volkswagen did not confirm the requested climate state",
             )
+
+    @classmethod
+    def raise_for_climate_battery_prompt(cls, root: ET.Element) -> None:
+        headings = (
+            "activate air conditioning using battery",
+            "klimatisierung über batterie aktivieren",
+        )
+        if any(value.casefold().rstrip("?").strip() in headings for value in cls.strings(root)):
+            raise TransientEndpointState(
+                "CLIMATE_BATTERY_CONFIRMATION_REQUIRED",
+                "Volkswagen requires permission to use the battery. Enable "
+                "climatisation-from-battery explicitly before retrying.",
+            )
+
+    @classmethod
+    def climate_control(cls, root: ET.Element, resource: str) -> ET.Element | None:
+        return next((
+            node for node in cls.resource_nodes(root, resource)
+            if node.attrib.get("enabled", "true") == "true"
+            and node.attrib.get("clickable") == "true"
+        ), None)
+
+    @classmethod
+    def climate_function_active(cls, root: ET.Element, function: str) -> bool | None:
+        # Visible toggles select the next start. Even a checked toggle is idle.
+        if cls.resource_nodes(root, f"/{function}_toggle"):
+            return False
+        for node in cls.resource_nodes(root, f"/{function}_description"):
+            text = node.attrib.get("text", "").strip().casefold()
+            if re.match(r"^(?:active|activated|aktiv|aktiviert)\b", text):
+                return True
+            if text in ("off", "aus"):
+                return False
+        return None
+
+    @classmethod
+    def battery_climate_switch(cls, root: ET.Element) -> ET.Element | None:
+        return next((
+            node for node in cls.resource_nodes(root, cls.BATTERY_CLIMATE_SWITCH)
+            if node.attrib.get("checkable") == "true"
+            and node.attrib.get("checked") in ("true", "false")
+        ), None)
+
+    @classmethod
+    def is_climate_panel(cls, root: ET.Element) -> bool:
+        labels = {label.casefold() for label in cls.CLIMATE_SETTINGS_LABELS}
+        return bool(cls.resource_nodes(root, "/clima_compose_view")
+                    or cls.resource_nodes(root, "/window_heating_title")) and any(
+            value.casefold() in labels for value in cls.strings(root)
+        )
+
+    def wait_for_climate_ui(
+        self, remote_name: str, ready: Callable[[ET.Element], bool],
+        reason: str, message: str, *, timeout: float | None = None,
+    ) -> ET.Element:
+        deadline = time.monotonic() + (self.ui_update_timeout if timeout is None else timeout)
+        while True:
+            root = self.dump_ui_with_overlay_recovery(remote_name)
+            self.raise_for_rate_limit_state(root)
+            self.raise_for_lockout_state(root)
+            self.raise_for_climate_battery_prompt(root)
+            if ready(root):
+                return root
+            if time.monotonic() >= deadline:
+                raise TransientEndpointState(reason, message)
+            time.sleep(0.5)
+
+    def tap_climate_control(self, root: ET.Element, resource: str) -> None:
+        node = self.climate_control(root, resource)
+        if node is None:
+            raise TransientEndpointState(
+                "CLIMATE_CONTROL_UNAVAILABLE",
+                "Volkswagen did not expose the requested climate control",
+            )
+        x, y = self.node_center(node)
+        self.shell("input", "tap", str(x), str(y))
+
+    @classmethod
+    def climate_switch_selected(cls, root: ET.Element, resource: str) -> bool | None:
+        node = cls.climate_control(root, resource)
+        if node is None or node.attrib.get("checked") not in ("true", "false"):
+            return None
+        return node.attrib["checked"] == "true"
+
+    def set_window_heating(self, desired: bool, with_climatisation: bool = False) -> bool:
+        with self.screen_session():
+            self.launch()
+            panel = self.open_climate(require_temperature=False)
+            if any(self.climate_function_active(panel, name) is None for name in (
+                "window_heating", "air_conditioning",
+            )):
+                panel = self.wait_for_climate_ui(
+                    "vw-window-heating-panel.xml",
+                    lambda root: self.climate_function_active(root, "window_heating") is not None
+                    and self.climate_function_active(root, "air_conditioning") is not None,
+                    "WINDOW_HEATING_UNAVAILABLE",
+                    "Volkswagen did not expose the manual window heating and air conditioning states",
+                )
+            current = self.climate_function_active(panel, "window_heating")
+            air = self.climate_function_active(panel, "air_conditioning")
+            if current is desired and (not desired or air is with_climatisation):
+                return current
+            if air and (not desired or not with_climatisation):
+                raise TransientEndpointState(
+                    "WINDOW_HEATING_REQUIRES_SHARED_STOP",
+                    "Volkswagen cannot isolate this window heating operation while air conditioning is active",
+                )
+            if desired:
+                # Select the window heater first so the dialog always has at
+                # least one selected function before Start.
+                for resource, selected in (
+                    ("/window_heating_toggle", True),
+                    ("/air_conditioning_toggle", with_climatisation),
+                ):
+                    if (resource == "/window_heating_toggle" and current) or (
+                        resource == "/air_conditioning_toggle" and air
+                    ):
+                        continue
+                    selection = self.climate_switch_selected(panel, resource)
+                    if selection is None:
+                        raise TransientEndpointState(
+                            "CLIMATE_CONTROL_UNAVAILABLE",
+                            "Volkswagen did not expose the requested climate switch state",
+                        )
+                    if selection is selected:
+                        continue
+                    self.tap_climate_control(panel, resource)
+                    panel = self.wait_for_climate_ui(
+                        "vw-window-heating-selection.xml",
+                        lambda root: self.climate_switch_selected(root, resource) is selected,
+                        "WINDOW_HEATING_SELECTION_UNCONFIRMED",
+                        "Volkswagen did not confirm the window heating start selection",
+                    )
+                self.tap_climate_control(panel, "/cta_start")
+            else:
+                self.tap_climate_control(panel, "/cta_stop")
+            self.wait_for_climate_ui(
+                "vw-window-heating-result.xml",
+                lambda root: self.climate_function_active(root, "window_heating") is desired
+                and self.climate_function_active(root, "air_conditioning") is (
+                    desired and with_climatisation
+                ),
+                "WINDOW_HEATING_UNCONFIRMED",
+                "Volkswagen did not confirm the requested window heating state",
+                timeout=max(self.ui_update_timeout, 45),
+            )
+            return desired
+
+    def open_battery_climate_settings(self, panel: ET.Element) -> ET.Element:
+        x, y = self.described_node_center_any(panel, self.CLIMATE_SETTINGS_LABELS)
+        self.shell("input", "tap", str(x), str(y))
+        return self.wait_for_climate_ui(
+            "vw-climate-battery-settings.xml",
+            lambda root: self.battery_climate_switch(root) is not None,
+            "CLIMATE_BATTERY_OPTION_UNAVAILABLE",
+            "Volkswagen did not expose the setting for climatisation from battery",
+        )
+
+    def set_climatisation_from_battery(self, desired: bool) -> bool:
+        with self.screen_session():
+            self.launch()
+            panel = self.open_climate(require_temperature=False)
+            settings = self.open_battery_climate_settings(panel)
+            selected = self.battery_climate_switch(settings)
+            assert selected is not None
+            if (selected.attrib["checked"] == "true") is desired:
+                return desired
+            self.tap_climate_control(settings, self.BATTERY_CLIMATE_SWITCH)
+            settings = self.wait_for_climate_ui(
+                "vw-climate-battery-save.xml",
+                lambda root: self.climate_switch_selected(root, self.BATTERY_CLIMATE_SWITCH)
+                is desired and self.climate_control(root, self.BATTERY_CLIMATE_SAVE) is not None,
+                "CLIMATE_BATTERY_SELECTION_UNCONFIRMED",
+                "Volkswagen did not confirm the new battery setting or offer to save it",
+            )
+            self.tap_climate_control(settings, self.BATTERY_CLIMATE_SAVE)
+            panel = self.wait_for_climate_ui(
+                "vw-climate-battery-saved.xml",
+                lambda root: self.battery_climate_switch(root) is None
+                and self.is_climate_panel(root),
+                "CLIMATE_BATTERY_SAVE_UNCONFIRMED",
+                "Volkswagen did not return to the climate dialog after saving",
+                timeout=max(self.ui_update_timeout, 45),
+            )
+            saved = self.open_battery_climate_settings(panel)
+            saved_switch = self.battery_climate_switch(saved)
+            assert saved_switch is not None
+            if (saved_switch.attrib["checked"] == "true") is not desired:
+                raise TransientEndpointState(
+                    "CLIMATE_BATTERY_SAVE_UNCONFIRMED",
+                    "Volkswagen did not persist the requested battery setting",
+                )
+            return desired
 
     @staticmethod
     def checked_nodes(root: ET.Element) -> list[ET.Element]:
@@ -3476,7 +3676,7 @@ class VolkswagenReader:
                 )
             time.sleep(0.5)
 
-    def open_climate(self) -> ET.Element:
+    def open_climate(self, *, require_temperature: bool = True) -> ET.Element:
         overview = self.open_overview(
             ("Vorklimatisierung.", "Air conditioning.", "Climate control.")
         )
@@ -3488,6 +3688,9 @@ class VolkswagenReader:
         deadline = time.monotonic() + self.ui_update_timeout
         while True:
             root = self.dump_ui("vw-climate.xml")
+            self.raise_for_climate_battery_prompt(root)
+            if not require_temperature and self.is_climate_panel(root):
+                return root
             try:
                 self.parse_target_temperature(root)
                 return root
@@ -3677,10 +3880,16 @@ class VolkswagenReader:
         climate = self.open_climate()
         result.targetTemperatureC = self.parse_target_temperature(climate)
         result.capabilities["climate.target-temperature"] = True
+        result.windowHeatingActive = self.climate_function_active(climate, "window_heating")
+        result.capabilities["climate.window-heating"] = result.windowHeatingActive is not None
         x, y = self.described_node_center_any(climate, ("Einstellungen", "Settings"))
         self.shell("input", "tap", str(x), str(y))
         time.sleep(self.detail_wait)
         settings = self.dump_ui("vw-climate-settings.xml")
+        battery_switch = self.battery_climate_switch(settings)
+        if battery_switch is not None:
+            result.climatisationFromBattery = battery_switch.attrib["checked"] == "true"
+        result.capabilities["climate.climatisation-from-battery"] = battery_switch is not None
         try:
             result.automaticWindowHeating = self.option_state(
                 settings,
@@ -3688,7 +3897,7 @@ class VolkswagenReader:
             )
         except RuntimeError:
             switches = self.checked_nodes(settings)
-            if len(switches) >= 2:
+            if battery_switch is None and len(switches) >= 2:
                 result.automaticWindowHeating = (
                     switches[1].attrib.get("checked") == "true"
                 )
@@ -5488,7 +5697,9 @@ class AppState:
         "climate/start",
         "climate/stop",
         "climate/temperature",
+        "climate/window-heating",
         "climate/option/automatic-window-heating",
+        "climate/option/climatisation-from-battery",
         "climate/option/zone-front-left",
         "climate/option/zone-front-right",
         "departure-time/enabled",
@@ -5980,8 +6191,12 @@ class AppState:
             "climate/temperature": detail_capabilities.get(
                 "climate.target-temperature"
             ),
+            "climate/window-heating": detail_capabilities.get("climate.window-heating"),
             "climate/option/automatic-window-heating": detail_capabilities.get(
                 "climate.automatic-window-heating"
+            ),
+            "climate/option/climatisation-from-battery": detail_capabilities.get(
+                "climate.climatisation-from-battery"
             ),
             "climate/option/zone-front-left": detail_capabilities.get(
                 "climate.zone-front-left"
@@ -6026,6 +6241,8 @@ class AppState:
                 ]
             },
             "climate/temperature": {"minimum": 15.5, "maximum": 30.0, "step": 0.5},
+            "climate/window-heating": {"allowedValues": [False, True]},
+            "climate/option/climatisation-from-battery": {"allowedValues": [False, True]},
             "departure-time/time": {
                 "format": "HH:MM",
                 "minuteStep": 5,
@@ -6470,25 +6687,45 @@ class AppState:
                 observedAt=datetime.now().astimezone().isoformat(timespec="seconds"),
             )
             return self.details.patch_value(details)
-        if name.startswith("climate/option/"):
-            desired = query["value"][0].casefold() in ("1", "true", "on")
-            option = name.removeprefix("climate/option/")
-            verified = self.reader.set_climate_option(option, desired)
-            attribute = {
-                "automatic-window-heating": "automaticWindowHeating",
-                "zone-front-left": "climateZoneFrontLeft",
-                "zone-front-right": "climateZoneFrontRight",
-            }[option]
+        if name == "climate/window-heating" or name.startswith("climate/option/"):
+            supplied = query["value"][0].casefold()
+            true_values = ("1", "true", "on")
+            boolean_values = (*true_values, "0", "false", "off")
+            if name in ("climate/window-heating", "climate/option/climatisation-from-battery"):
+                if supplied not in boolean_values:
+                    raise ValueError("Climate value must be a boolean")
+            desired = supplied in true_values
+            capability = None
+            if name == "climate/window-heating":
+                with_climatisation = query.get("withClimatisation", ["false"])[0].casefold()
+                if with_climatisation not in boolean_values:
+                    raise ValueError("withClimatisation must be a boolean")
+                verified = self.reader.set_window_heating(
+                    desired, with_climatisation in true_values
+                )
+                attribute = "windowHeatingActive"
+                capability = "climate.window-heating"
+            elif name == "climate/option/climatisation-from-battery":
+                verified = self.reader.set_climatisation_from_battery(desired)
+                attribute = "climatisationFromBattery"
+                capability = "climate.climatisation-from-battery"
+            else:
+                option = name.removeprefix("climate/option/")
+                verified = self.reader.set_climate_option(option, desired)
+                attribute = {
+                    "automatic-window-heating": "automaticWindowHeating",
+                    "zone-front-left": "climateZoneFrontLeft",
+                    "zone-front-right": "climateZoneFrontRight",
+                }[option]
             with self.details.lock:
                 current = self.details.value or DetailData()
+            changes = {attribute: verified}
+            if capability is not None:
+                changes["capabilities"] = {**(current.capabilities or {}), capability: True}
             details = replace(
                 current,
-                **{
-                    attribute: verified,
-                    "observedAt": datetime.now()
-                    .astimezone()
-                    .isoformat(timespec="seconds"),
-                },
+                observedAt=datetime.now().astimezone().isoformat(timespec="seconds"),
+                **changes,
             )
             return self.details.patch_value(details)
         if name.startswith("departure-time/"):

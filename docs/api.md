@@ -76,6 +76,11 @@ distance when the app provides them. Departure entries keep the existing
 `time` and `day` fields and add a one-based `index` plus `enabled` when the
 switch state is exposed.
 
+`windowHeatingActive` reports the observed state of manual window heating.
+`climatisationFromBattery` reports the saved permission to use the high-voltage
+battery for stationary climatisation and window heating. Both fields are
+`null` when the corresponding app controls or status are unavailable.
+
 `batteryHealthPercent` is the explicitly labelled battery state of health
 (0–100%, optional), distinct from charge SoC. `batteryHealthCalculatedOn` retains
 the app's localized calculation date as a string; it is not an ISO timestamp.
@@ -264,12 +269,29 @@ Direct-charge limits support 0 through 50 percent in ten-point steps.
 - `POST /action/climate/start`
 - `POST /action/climate/stop`
 - `POST /action/climate/temperature?value=20.5`
+- `POST /action/climate/window-heating?value=true`
+- `POST /action/climate/window-heating?value=false`
+- `POST /action/climate/window-heating?value=true&withClimatisation=true`
 - `POST /action/climate/option/automatic-window-heating?value=true`
+- `POST /action/climate/option/climatisation-from-battery?value=true`
+- `POST /action/climate/option/climatisation-from-battery?value=false`
 - `POST /action/climate/option/zone-front-left?value=true`
 - `POST /action/climate/option/zone-front-right?value=true`
 
 Temperatures support 15.5 through 30.0 degrees Celsius in half-degree steps;
 Volkswagen `LO` and `HI` variants map to the lower and upper boundaries.
+
+Manual window heating starts on its own by default. The optional
+`withClimatisation=true` starts both functions when the app offers Start.
+On vehicles with a shared Stop button, stopping window heating alone
+requires that climatisation be off. Use `/action/climate/stop` when you
+intend to stop both running functions. The automatic window heating option
+continues to control the saved automation preference.
+
+If Volkswagen asks for permission to use the battery during either start
+operation, the API returns `CLIMATE_BATTERY_CONFIRMATION_REQUIRED`. To allow
+battery use, set `climatisation-from-battery` explicitly, then retry the start.
+Changing the saved battery option does not start either function.
 
 ### Departure times
 
