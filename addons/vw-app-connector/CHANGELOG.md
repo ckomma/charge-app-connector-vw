@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.42
+
+- Include `windowHeatingActive` in the response to `POST /action/climate/stop`.
+  Read the climate dialog after the stop and return `false` only when the app
+  confirms that window heating is off. Return `true` if it is still active or
+  `null` if its state cannot be read (#38).
+
 ## 0.1.41
 
 - Reopen the climate dialog once when Volkswagen returns to the vehicle

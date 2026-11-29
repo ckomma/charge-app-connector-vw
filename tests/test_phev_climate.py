@@ -5,7 +5,14 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
-from vw_app_connector import AppState, DetailData, TransientEndpointState, VolkswagenReader
+from vw_app_connector import (
+    AppState,
+    DetailData,
+    RequestHandler,
+    TransientEndpointState,
+    VehicleData,
+    VolkswagenReader,
+)
 
 
 def panel(settings, air, window, action="start"):
@@ -196,6 +203,60 @@ class PhevClimateTests(unittest.TestCase):
                     reader = reader_for(climate, after)
                     self.assertIs(reader.set_climatisation_from_battery(desired), desired)
                     reader.shell.assert_called_once_with("input", "tap", "10", "45")
+
+    def test_climate_stop_response_reports_only_the_observed_window_heating_state(self):
+        for settings_label, climate_label, window_state, expected in (
+            ("Settings", "Climate control", "Off", False),
+            ("Einstellungen", "Vorklimatisierung", True, False),
+            ("Settings", "Climate control", "Active", True),
+            ("Einstellungen", "Vorklimatisierung", "Auto", None),
+            ("Settings", "Climate control", None, None),
+        ):
+            with self.subTest(settings=settings_label, window_state=window_state):
+                overview = ET.fromstring(
+                    f'<hierarchy><node content-desc="{climate_label}. Active." '
+                    'bounds="[0,0][20,10]"/></hierarchy>'
+                )
+                stop = ET.fromstring(
+                    '<hierarchy><node text="Stop" clickable="true" bounds="[0,60][20,70]"/></hierarchy>'
+                )
+                feedback = ET.fromstring(
+                    '<hierarchy><node text="Start" clickable="true" bounds="[0,60][20,70]"/></hierarchy>'
+                )
+                reader = reader_for(None, stop, feedback)
+                reader.open_overview = Mock(return_value=overview)
+                reader.open_climate = VolkswagenReader.open_climate.__get__(reader)
+                reader.dump_ui = Mock(return_value=(
+                    panel(settings_label, True, window_state)
+                    if window_state is not None else ET.Element("hierarchy")
+                ))
+                observed_charge = VehicleData(climater=False, status="C")
+                reader.with_retries = Mock(return_value=observed_charge)
+                state = object.__new__(AppState)
+                state.reader = reader
+                state.charge = SimpleNamespace(set_value=Mock(return_value=observed_charge))
+                state.action = state._action
+                request = object.__new__(RequestHandler)
+                request.state = state
+                request.api_key = "test-key"
+                request.headers = {"X-API-Key": "test-key"}
+                request.path = "/action/climate/stop"
+                request.send_json = Mock()
+
+                with patch("time.sleep"):
+                    request.do_POST()
+
+                payload, status = request.send_json.call_args.args
+                self.assertEqual(status, 200)
+                self.assertIs(payload["climater"], False)
+                self.assertEqual(payload["status"], "C")
+                self.assertIs(payload["windowHeatingActive"], expected)
+                state.charge.set_value.assert_called_once_with(observed_charge)
+                self.assertEqual(reader.shell.call_args_list, [
+                    call("input", "tap", "10", "5"),   # open the climate dialog
+                    call("input", "tap", "10", "65"),  # Stop
+                    call("input", "tap", "10", "5"),   # reopen for readback
+                ])
 
     def test_new_actions_patch_only_their_observed_state(self):
         state = object.__new__(AppState)

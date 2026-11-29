@@ -3351,68 +3351,85 @@ class VolkswagenReader:
 
     def set_climater(self, desired: bool) -> VehicleData:
         with self.screen_session():
-            self.launch()
-            overview = self.open_overview()
-            overview_text = "\n".join(self.strings(overview))
-            current = self.parse_climater(overview_text)
-            if current != desired:
-                x, y = self.described_node_center_any(
-                    overview,
-                    ("Vorklimatisierung.", "Air conditioning.", "Climate control."),
-                )
-                self.shell("input", "tap", str(x), str(y))
-                time.sleep(self.detail_wait)
-                detail = self.dump_ui_with_overlay_recovery("vw-climate-action.xml")
+            return self._set_climater(desired)
+
+    def stop_climate(self) -> tuple[VehicleData, bool | None]:
+        with self.screen_session():
+            result = self._set_climater(False)
+            # The normal charge readback leaves the app on the charging page.
+            # Return to the overview before opening the climate dialog again.
+            try:
+                self.launch()
+                panel = self.open_climate(require_temperature=False)
+            except UsageLimit:
+                raise
+            except RuntimeError:
+                return result, None
+            return result, self.climate_function_active(panel, "window_heating")
+
+    def _set_climater(self, desired: bool) -> VehicleData:
+        self.launch()
+        overview = self.open_overview()
+        overview_text = "\n".join(self.strings(overview))
+        current = self.parse_climater(overview_text)
+        if current != desired:
+            x, y = self.described_node_center_any(
+                overview,
+                ("Vorklimatisierung.", "Air conditioning.", "Climate control."),
+            )
+            self.shell("input", "tap", str(x), str(y))
+            time.sleep(self.detail_wait)
+            detail = self.dump_ui_with_overlay_recovery("vw-climate-action.xml")
+            self.raise_for_rate_limit_state(detail)
+            self.raise_for_lockout_state(detail)
+            self.raise_for_climate_battery_prompt(detail)
+            labels = ("Starten", "Start") if desired else ("Stoppen", "Stop")
+            x, y = self.described_node_center_any(detail, labels)
+            self.shell("input", "tap", str(x), str(y))
+            # Wait for command feedback on this page before reading the
+            # overview; a fixed delay does not establish completion.
+            # Vehicle commands can outlast a normal navigation transition.
+            deadline = time.monotonic() + max(self.ui_update_timeout, 45)
+            expected = ("Stoppen", "Stopp", "Stop") if desired else ("Starten", "Start")
+            while True:
+                detail = self.dump_ui_with_overlay_recovery("vw-climate-action-result.xml")
                 self.raise_for_rate_limit_state(detail)
                 self.raise_for_lockout_state(detail)
                 self.raise_for_climate_battery_prompt(detail)
-                labels = ("Starten", "Start") if desired else ("Stoppen", "Stop")
-                x, y = self.described_node_center_any(detail, labels)
-                self.shell("input", "tap", str(x), str(y))
-                # Wait for command feedback on this page before reading the
-                # overview; a fixed delay does not establish completion.
-                # Vehicle commands can outlast a normal navigation transition.
-                deadline = time.monotonic() + max(self.ui_update_timeout, 45)
-                expected = ("Stoppen", "Stopp", "Stop") if desired else ("Starten", "Start")
-                while True:
-                    detail = self.dump_ui_with_overlay_recovery("vw-climate-action-result.xml")
-                    self.raise_for_rate_limit_state(detail)
-                    self.raise_for_lockout_state(detail)
-                    self.raise_for_climate_battery_prompt(detail)
-                    feedback = "\n".join(self.strings(detail))
-                    overview_confirmed = (
-                        self.parse_locked(feedback) is not None
-                        and self.parse_climater(feedback) is desired
-                    )
-                    if overview_confirmed or any(
-                        node.attrib.get("enabled", "true") == "true"
-                        and (node.attrib.get("clickable") == "true"
-                             or node.attrib.get("class", "").endswith("Button"))
-                        and any(self.text_matches_label(node.attrib.get(key, ""), label)
-                                for key in ("text", "content-desc") for label in expected)
-                        for node in detail.iter()
-                    ):
-                        break
-                    if time.monotonic() >= deadline:
-                        raise TransientEndpointState(
-                            "CLIMATE_ACTION_UNCONFIRMED",
-                            "Volkswagen did not confirm the requested climate state",
-                        )
-                    time.sleep(.5)
-            # The command can be acknowledged before the overview reflects
-            # its result. Read back with a bounded wait, without tapping again.
-            deadline = time.monotonic() + self.ui_update_timeout
-            for attempt in range(3):
-                result = self.with_retries(self._read, "ACTION_VERIFY")
-                if result.climater is desired:
-                    return result
-                if attempt == 2 or time.monotonic() >= deadline:
+                feedback = "\n".join(self.strings(detail))
+                overview_confirmed = (
+                    self.parse_locked(feedback) is not None
+                    and self.parse_climater(feedback) is desired
+                )
+                if overview_confirmed or any(
+                    node.attrib.get("enabled", "true") == "true"
+                    and (node.attrib.get("clickable") == "true"
+                         or node.attrib.get("class", "").endswith("Button"))
+                    and any(self.text_matches_label(node.attrib.get(key, ""), label)
+                            for key in ("text", "content-desc") for label in expected)
+                    for node in detail.iter()
+                ):
                     break
-                time.sleep(3)
-            raise TransientEndpointState(
-                "CLIMATE_ACTION_UNCONFIRMED",
-                "Volkswagen did not confirm the requested climate state",
-            )
+                if time.monotonic() >= deadline:
+                    raise TransientEndpointState(
+                        "CLIMATE_ACTION_UNCONFIRMED",
+                        "Volkswagen did not confirm the requested climate state",
+                    )
+                time.sleep(.5)
+        # The command can be acknowledged before the overview reflects
+        # its result. Read back with a bounded wait, without tapping again.
+        deadline = time.monotonic() + self.ui_update_timeout
+        for attempt in range(3):
+            result = self.with_retries(self._read, "ACTION_VERIFY")
+            if result.climater is desired:
+                return result
+            if attempt == 2 or time.monotonic() >= deadline:
+                break
+            time.sleep(3)
+        raise TransientEndpointState(
+            "CLIMATE_ACTION_UNCONFIRMED",
+            "Volkswagen did not confirm the requested climate state",
+        )
 
     @classmethod
     def raise_for_climate_battery_prompt(cls, root: ET.Element) -> None:
@@ -3706,6 +3723,8 @@ class VolkswagenReader:
         deadline = time.monotonic() + self.ui_update_timeout
         while True:
             root = self.dump_ui("vw-climate.xml")
+            self.raise_for_rate_limit_state(root)
+            self.raise_for_lockout_state(root)
             self.raise_for_climate_battery_prompt(root)
             if not require_temperature and self.is_climate_panel(root):
                 return root
@@ -6683,13 +6702,18 @@ class AppState:
     def _action(self, name: str, query: dict[str, list[str]]) -> object:
         if name == "software/refresh":
             return self.software.refresh(raise_errors=True)
+        if name == "climate/stop":
+            vehicle, window_heating = self.reader.stop_climate()
+            return {
+                **asdict(self.charge.set_value(vehicle)),
+                "windowHeatingActive": window_heating,
+            }
         actions: dict[str, Callable[[], object]] = {
             "lock": lambda: self.reader.set_locked(True),
             "unlock": lambda: self.reader.set_locked(False),
             "charging/start": lambda: self.reader.set_charging(True),
             "charging/stop": lambda: self.reader.set_charging(False),
             "climate/start": lambda: self.reader.set_climater(True),
-            "climate/stop": lambda: self.reader.set_climater(False),
         }
         if name in actions:
             value = actions[name]()
