@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.40
+
+- Read and set reduced AC charging on layouts without a target SoC slider.
+  Read the saved switch state back and preserve any known target SoC in the
+  charge cache.
+- Add a manual window heating action for supported vehicles. It can start
+  window heating on its own or together with climatisation. Guard the shared
+  Stop button when only window heating should stop.
+- Add a separate climatisation-from-battery setting and report the observed
+  values for manual window heating and battery permission in `/details`.
+  Report a battery confirmation prompt during start so callers can opt in
+  explicitly.
+- Exercise the Golf 8 PHEV flows using German and English UI fixtures. Verify
+  reduced AC charging and regular climate start/stop live on an ID.7.
+  Live verification of the Golf-specific flows is pending.
+
 ## 0.1.39
 
 - Add authenticated `POST /admin/refresh/trips` to queue an early paired
