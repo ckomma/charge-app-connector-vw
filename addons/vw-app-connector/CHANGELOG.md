@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.43
+
+- Check the climate dialog for the shared Stop control even when the vehicle
+  overview reports that climatisation is off. Send Stop once and verify the
+  result in the dialog.
+- Return `CLIMATE_ACTION_UNCONFIRMED` if a previously observed manual window
+  heating state cannot be confirmed off after the shared stop. Live
+  confirmation on the Golf 8 PHEV is pending (#38).
+
 ## 0.1.42
 
 - Include `windowHeatingActive` in the response to `POST /action/climate/stop`.

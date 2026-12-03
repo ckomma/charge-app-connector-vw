@@ -288,10 +288,13 @@ requires that climatisation be off. Use `/action/climate/stop` when you
 intend to stop both running functions. The automatic window heating option
 continues to control the saved automation preference.
 
-The `/action/climate/stop` response also includes `windowHeatingActive`. It
-reports `false` when the climate dialog confirms that window heating is off,
-`true` when it still shows active heating, or `null` when the state could
-not be read.
+The connector checks the climate dialog for the shared Stop control even
+when the vehicle overview reports that climatisation is off. The
+`/action/climate/stop` response includes `windowHeatingActive`. This is
+`false` when the dialog confirms that window heating is off or `null`
+when the vehicle exposes no manual heating state. If the dialog showed a
+manual heating state before the stop and cannot confirm it is now off, the
+action returns `CLIMATE_ACTION_UNCONFIRMED`.
 
 If Volkswagen asks for permission to use the battery during either start
 operation, the API returns `CLIMATE_BATTERY_CONFIRMATION_REQUIRED`. To allow

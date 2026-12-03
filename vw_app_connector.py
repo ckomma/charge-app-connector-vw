@@ -3355,17 +3355,44 @@ class VolkswagenReader:
 
     def stop_climate(self) -> tuple[VehicleData, bool | None]:
         with self.screen_session():
-            result = self._set_climater(False)
-            # The normal charge readback leaves the app on the charging page.
-            # Return to the overview before opening the climate dialog again.
-            try:
-                self.launch()
-                panel = self.open_climate(require_temperature=False)
-            except UsageLimit:
-                raise
-            except RuntimeError:
-                return result, None
-            return result, self.climate_function_active(panel, "window_heating")
+            self.launch()
+            panel = self.open_climate(require_temperature=False)
+
+            def stopped(root: ET.Element, *, require_window: bool = False) -> bool:
+                window = self.climate_function_active(root, "window_heating")
+                air = self.climate_function_active(root, "air_conditioning")
+                if (air is True or window is True or (require_window and window is None)
+                        or self.climate_command_control(root, start=False) is not None):
+                    return False
+                return air is False or self.climate_command_control(root, start=True) is not None
+
+            def ready(root: ET.Element) -> bool:
+                return self.climate_command_control(root, start=False) is not None or stopped(root)
+
+            # The overview can report air conditioning off while the dialog
+            # still offers the shared Stop command.
+            if not ready(panel):
+                panel = self.wait_for_climate_ui(
+                    "vw-climate-stop-panel.xml", ready,
+                    "CLIMATE_ACTION_UNCONFIRMED",
+                    "Volkswagen did not expose a stop control or confirm that climate is off",
+                )
+            window = self.climate_function_active(panel, "window_heating")
+            stop = self.climate_command_control(panel, start=False)
+            if stop is not None:
+                x, y = self.node_center(stop)
+                self.shell("input", "tap", str(x), str(y))
+                panel = self.wait_for_climate_readback(
+                    "vw-climate-stop-result.xml",
+                    lambda root: stopped(root, require_window=window is not None),
+                    "CLIMATE_ACTION_UNCONFIRMED",
+                    "Volkswagen did not confirm that the climate functions stopped",
+                )
+                window = self.climate_function_active(panel, "window_heating")
+
+            result = self.with_retries(self._read, "ACTION_VERIFY")
+            result.climater = False  # Confirmed in the climate dialog.
+            return result, window
 
     def _set_climater(self, desired: bool) -> VehicleData:
         self.launch()
@@ -3453,6 +3480,24 @@ class VolkswagenReader:
         ), None)
 
     @classmethod
+    def climate_command_control(cls, root: ET.Element, *, start: bool) -> ET.Element | None:
+        native = cls.climate_control(root, "/cta_start" if start else "/cta_stop")
+        if native is not None:
+            return native
+        if not (cls.is_climate_panel(root) or cls.resource_nodes(root, "/design_bottom_sheet")):
+            return None
+        labels = ("start", "starten") if start else ("stop", "stopp", "stoppen")
+        return next((
+            node for node in root.iter()
+            if node.attrib.get("enabled", "true") == "true"
+            and (node.attrib.get("clickable") == "true"
+                 or node.attrib.get("class", "").endswith("Button"))
+            and any(node.attrib.get(key, "").strip().casefold() in labels
+                    for key in ("text", "content-desc"))
+            and cls.node_center(node) is not None
+        ), None)
+
+    @classmethod
     def climate_function_active(cls, root: ET.Element, function: str) -> bool | None:
         # Visible toggles select the next start. Even a checked toggle is idle.
         if cls.resource_nodes(root, f"/{function}_toggle"):
@@ -3496,6 +3541,37 @@ class VolkswagenReader:
             if time.monotonic() >= deadline:
                 raise TransientEndpointState(reason, message)
             time.sleep(0.5)
+
+    def wait_for_climate_readback(
+        self, remote_name: str, confirmed: Callable[[ET.Element], bool],
+        reason: str, message: str,
+    ) -> ET.Element:
+        reopened = False
+
+        def verify(root: ET.Element) -> bool:
+            nonlocal reopened
+            if confirmed(root):
+                return True
+            if (reopened or self.is_climate_panel(root)
+                    or self.resource_nodes(root, "/design_bottom_sheet")
+                    or self.resource_nodes(root, "/window_heating_title")
+                    or self.climate_function_active(root, "window_heating") is not None
+                    or self.climate_function_active(root, "air_conditioning") is not None):
+                return False
+            # The overview cannot confirm window heating. Reopen for readback
+            # at most once without resending the command.
+            try:
+                self.range_tile_center(root)
+                x, y = self.described_node_center_any(root, self.CLIMATE_TILE_LABELS)
+            except RuntimeError:
+                return False
+            reopened = True
+            self.shell("input", "tap", str(x), str(y))
+            return False
+
+        return self.wait_for_climate_ui(
+            remote_name, verify, reason, message, timeout=max(self.ui_update_timeout, 45),
+        )
 
     def tap_climate_control(self, root: ET.Element, resource: str) -> None:
         node = self.climate_control(root, resource)
@@ -3567,36 +3643,13 @@ class VolkswagenReader:
             else:
                 self.tap_climate_control(panel, "/cta_stop")
 
-            reopened = False
             expected_air = desired and with_climatisation
-
-            def confirmed(root: ET.Element) -> bool:
-                nonlocal reopened
-                window = self.climate_function_active(root, "window_heating")
-                air = self.climate_function_active(root, "air_conditioning")
-                if window is desired and air is expected_air:
-                    return True
-                if (reopened or window is not None or air is not None
-                        or self.resource_nodes(root, "/design_bottom_sheet")):
-                    return False
-                # Some app layouts close the dialog after Start or Stop. The
-                # overview tile describes air conditioning only, so reopen the
-                # dialog for readback without resending the vehicle command.
-                try:
-                    self.range_tile_center(root)
-                    x, y = self.described_node_center_any(root, self.CLIMATE_TILE_LABELS)
-                except RuntimeError:
-                    return False
-                reopened = True
-                self.shell("input", "tap", str(x), str(y))
-                return False
-
-            self.wait_for_climate_ui(
+            self.wait_for_climate_readback(
                 "vw-window-heating-result.xml",
-                confirmed,
+                lambda root: self.climate_function_active(root, "window_heating") is desired
+                and self.climate_function_active(root, "air_conditioning") is expected_air,
                 "WINDOW_HEATING_UNCONFIRMED",
                 "Volkswagen did not confirm the requested window heating state",
-                timeout=max(self.ui_update_timeout, 45),
             )
             return desired
 
@@ -3726,7 +3779,11 @@ class VolkswagenReader:
             self.raise_for_rate_limit_state(root)
             self.raise_for_lockout_state(root)
             self.raise_for_climate_battery_prompt(root)
-            if not require_temperature and self.is_climate_panel(root):
+            if not require_temperature and (
+                self.is_climate_panel(root)
+                or self.climate_command_control(root, start=False) is not None
+                or self.climate_command_control(root, start=True) is not None
+            ):
                 return root
             try:
                 self.parse_target_temperature(root)

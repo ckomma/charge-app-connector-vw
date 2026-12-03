@@ -204,33 +204,23 @@ class PhevClimateTests(unittest.TestCase):
                     self.assertIs(reader.set_climatisation_from_battery(desired), desired)
                     reader.shell.assert_called_once_with("input", "tap", "10", "45")
 
-    def test_climate_stop_response_reports_only_the_observed_window_heating_state(self):
-        for settings_label, climate_label, window_state, expected in (
-            ("Settings", "Climate control", "Off", False),
-            ("Einstellungen", "Vorklimatisierung", True, False),
-            ("Settings", "Climate control", "Active", True),
-            ("Einstellungen", "Vorklimatisierung", "Auto", None),
-            ("Settings", "Climate control", None, None),
+    def test_shared_stop_uses_dialog_when_overview_incorrectly_reports_off(self):
+        for settings_label, climate_label, active in (
+            ("Settings", "Climate control. Off. Open details", "Active"),
+            ("Einstellungen", "Vorklimatisierung. Aus. Details öffnen", "Aktiv"),
         ):
-            with self.subTest(settings=settings_label, window_state=window_state):
+            with self.subTest(settings=settings_label):
                 overview = ET.fromstring(
-                    f'<hierarchy><node content-desc="{climate_label}. Active." '
-                    'bounds="[0,0][20,10]"/></hierarchy>'
+                    '<hierarchy><node content-desc="Battery range 20 km" bounds="[0,20][20,40]"/>'
+                    f'<node content-desc="{climate_label}" bounds="[0,0][20,10]"/></hierarchy>'
                 )
-                stop = ET.fromstring(
-                    '<hierarchy><node text="Stop" clickable="true" bounds="[0,60][20,70]"/></hierarchy>'
-                )
-                feedback = ET.fromstring(
-                    '<hierarchy><node text="Start" clickable="true" bounds="[0,60][20,70]"/></hierarchy>'
-                )
-                reader = reader_for(None, stop, feedback)
+                running = panel(settings_label, active, active, "stop")
+                idle = panel(settings_label, True, False)
+                reader = reader_for(None, overview, overview, idle)
                 reader.open_overview = Mock(return_value=overview)
                 reader.open_climate = VolkswagenReader.open_climate.__get__(reader)
-                reader.dump_ui = Mock(return_value=(
-                    panel(settings_label, True, window_state)
-                    if window_state is not None else ET.Element("hierarchy")
-                ))
-                observed_charge = VehicleData(climater=False, status="C")
+                reader.dump_ui = Mock(return_value=running)
+                observed_charge = VehicleData(climater=True, status="C")
                 reader.with_retries = Mock(return_value=observed_charge)
                 state = object.__new__(AppState)
                 state.reader = reader
@@ -250,13 +240,48 @@ class PhevClimateTests(unittest.TestCase):
                 self.assertEqual(status, 200)
                 self.assertIs(payload["climater"], False)
                 self.assertEqual(payload["status"], "C")
-                self.assertIs(payload["windowHeatingActive"], expected)
+                self.assertIs(payload["windowHeatingActive"], False)
                 state.charge.set_value.assert_called_once_with(observed_charge)
                 self.assertEqual(reader.shell.call_args_list, [
                     call("input", "tap", "10", "5"),   # open the climate dialog
                     call("input", "tap", "10", "65"),  # Stop
                     call("input", "tap", "10", "5"),   # reopen for readback
                 ])
+
+    def test_shared_stop_requires_heating_readback_when_it_was_observed(self):
+        running = panel("Settings", "Active", "Active", "stop")
+        for final_window in ("Active", "Auto"):
+            with self.subTest(final_window=final_window):
+                final = panel("Settings", True, final_window)
+                reader = reader_for(running, final)
+                reader.with_retries = Mock()
+                with patch("vw_app_connector.time.monotonic", side_effect=[0, 46]):
+                    with self.assertRaises(TransientEndpointState) as error:
+                        reader.stop_climate()
+                self.assertEqual(error.exception.reason, "CLIMATE_ACTION_UNCONFIRMED")
+                reader.shell.assert_called_once_with("input", "tap", "10", "65")
+                reader.with_retries.assert_not_called()
+
+    def test_shared_stop_preserves_legacy_layout_and_already_idle_behavior(self):
+        def legacy(label):
+            return ET.fromstring(
+                '<hierarchy><node resource-id="vw:id/design_bottom_sheet" '
+                f'bounds="[0,0][40,80]"><node text="{label}" clickable="true" '
+                'bounds="[0,60][20,70]"/></node></hierarchy>'
+            )
+
+        idle = legacy("Starten")
+        for initial in (legacy("Stopp"), idle):
+            with self.subTest(initial=initial[0][0].get("text")):
+                reader = reader_for(initial, idle)
+                reader.with_retries = Mock(return_value=VehicleData(climater=False))
+                result, window = reader.stop_climate()
+                self.assertIs(result.climater, False)
+                self.assertIsNone(window)
+                if initial is idle:
+                    reader.shell.assert_not_called()
+                else:
+                    reader.shell.assert_called_once_with("input", "tap", "10", "65")
 
     def test_new_actions_patch_only_their_observed_state(self):
         state = object.__new__(AppState)
