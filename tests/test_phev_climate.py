@@ -283,6 +283,30 @@ class PhevClimateTests(unittest.TestCase):
                 else:
                     reader.shell.assert_called_once_with("input", "tap", "10", "65")
 
+    def test_shared_stop_uses_compose_button_with_a_separate_label(self):
+        def compose(label, enabled=True):
+            return ET.fromstring(
+                '<hierarchy><node resource-id="vw:id/design_bottom_sheet" bounds="[0,0][40,80]">'
+                '<node resource-id="vw:id/cta_button_compose_view" bounds="[0,50][40,80]">'
+                f'<node clickable="true" enabled="{str(enabled).lower()}" bounds="[0,60][40,80]">'
+                f'<node text="{label}" clickable="false" bounds="[5,63][15,73]"/>'
+                '</node></node></node></hierarchy>'
+            )
+
+        for stop_label in ("Stop", "Stopp"):
+            with self.subTest(stop_label=stop_label):
+                running = compose(stop_label)
+                idle = compose("Start")
+                reader = reader_for(running, idle)
+                reader.with_retries = Mock(return_value=VehicleData(climater=True))
+
+                result, window = reader.stop_climate()
+
+                self.assertIs(result.climater, False)
+                self.assertIsNone(window)
+                reader.shell.assert_called_once_with("input", "tap", "20", "70")
+                self.assertIsNone(reader.climate_command_control(compose(stop_label, False), start=False))
+
     def test_new_actions_patch_only_their_observed_state(self):
         state = object.__new__(AppState)
         state.reader = Mock()

@@ -22,17 +22,15 @@ Based on [janphkre/charge-app-connector](https://github.com/janphkre/charge-app-
 
 ## Compatibility
 
-The verified write-action baseline is Volkswagen app `4.8.1` (`408010`).
-German and English real-phone tests cover reads, climate start/stop, charging
-stop/start and remote lock/unlock. Lock actions now wait for completed vehicle
-feedback and verify the result; pending labels remain unknown. The corrected
-unlock was physically confirmed by the user in both languages. Existing
-explicit version settings remain unchanged. See the
-[compatibility findings](docs/compatibility-4.8.1.md).
+The verified write-action baseline is Volkswagen app `4.12.2` (`412020`).
+When upgrading an installation with an explicit `VERIFIED_APP_VERSION` or
+Home Assistant `verified_app_version` setting, set it to `4.12.2` after
+confirming the installed Volkswagen app version in `/health`.
+See the [4.12.2 compatibility findings](docs/compatibility-4.12.2.md).
 
-Version `4.8.1` uses localized vehicle-location map controls, supported alongside
-the previous labels. Optional battery-health and vehicle-software fields are
-available when the app exposes them; this test account exposed neither feature.
+See the [earlier 4.8.1 verification](docs/compatibility-4.8.1.md) for localized
+map controls and lock feedback. Optional battery-health and vehicle-software
+fields are available when the app exposes them.
 
 Requirements:
 
@@ -113,7 +111,7 @@ Settings -> Add-ons -> Add-on Store -> Repositories
 
 The app uses the same connector code, stores persistent state below
 Supervisor-managed `/data`, defaults to manual boot and currently reports
-version `0.1.43`. See the [installation guide](deploy/home-assistant/README.md).
+version `0.1.44`. See the [installation guide](deploy/home-assistant/README.md).
 
 ## Integrations
 

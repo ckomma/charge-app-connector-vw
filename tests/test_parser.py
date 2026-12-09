@@ -1609,8 +1609,10 @@ class ParserTests(unittest.TestCase):
     def test_explicit_idle_feedback_overrides_stop_control(self):
         for text in (
             "Laden stoppen. Zielladestand erreicht. Lädt gerade nicht.",
+            "Laden stoppen. Laden angehalten.",
             "Laden stoppen. Lädt nicht.",
             "Stop charging. Target charge level reached. Not charging.",
+            "Stop charging. Charging stopped.",
             "Stop charging. Is not currently charging.",
         ):
             with self.subTest(text=text):
@@ -1823,7 +1825,9 @@ class ParserTests(unittest.TestCase):
         overview = ET.fromstring('<hierarchy><node content-desc="Battery range: 300 km" bounds="[100,500][900,760]"/></hierarchy>')
         for label in (
             "Laden stoppen. Zielladestand erreicht. Lädt gerade nicht.",
+            "Laden stoppen. Laden angehalten.",
             "Stop charging. Target charge level reached. Not charging.",
+            "Stop charging. Charging stopped.",
         ):
             detail = ET.Element("hierarchy")
             ET.SubElement(detail, "node", text="State of charge: 80 percent")

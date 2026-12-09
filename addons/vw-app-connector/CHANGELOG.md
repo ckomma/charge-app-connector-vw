@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.44
+
+- Recognize the climate dialog's Start and Stop controls when Volkswagen
+  exposes the label separately inside the clickable button.
+- Treat explicit `Laden angehalten` and `Charging stopped` status messages as
+  idle even when the charging stop control is still visible.
+- Use Volkswagen app 4.12.2 as the verified version for vehicle commands.
+  Installations with an explicitly configured version can update that setting
+  after checking the phone's installed version in `/health`.
+
 ## 0.1.43
 
 - Check the climate dialog for the shared Stop control even when the vehicle

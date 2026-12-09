@@ -1967,6 +1967,7 @@ class VolkswagenReader:
     def text_reports_idle_charging(text: str) -> bool:
         return bool(re.search(
             r"Lädt\s+(?:gerade\s+)?nicht|Wird\s+(?:gerade\s+)?nicht\s+geladen|"
+            r"\b(?:Laden\s+angehalten|Charging\s+stopped)\b|"
             r"Zielladestand\s+erreicht|(?:Is\s+)?not\s+(?:currently\s+)?charging|"
             r"(?:Target\s+charge\s+(?:level\s+)?|Charge\s+target\s+)reached",
             text, re.IGNORECASE,
@@ -3487,7 +3488,7 @@ class VolkswagenReader:
         if not (cls.is_climate_panel(root) or cls.resource_nodes(root, "/design_bottom_sheet")):
             return None
         labels = ("start", "starten") if start else ("stop", "stopp", "stoppen")
-        return next((
+        labelled = next((
             node for node in root.iter()
             if node.attrib.get("enabled", "true") == "true"
             and (node.attrib.get("clickable") == "true"
@@ -3496,6 +3497,18 @@ class VolkswagenReader:
                     for key in ("text", "content-desc"))
             and cls.node_center(node) is not None
         ), None)
+        if labelled is not None:
+            return labelled
+
+        # Compose can expose the label only on a child of the clickable control.
+        for container in cls.resource_nodes(root, "/cta_button_compose_view"):
+            for button in reversed(list(container.iter())):
+                if (button.attrib.get("clickable") == "true"
+                        and button.attrib.get("enabled", "true") == "true"
+                        and cls.node_center(button) is not None
+                        and any(value.casefold() in labels for value in cls.strings(button))):
+                    return button
+        return None
 
     @classmethod
     def climate_function_active(cls, root: ET.Element, function: str) -> bool | None:
@@ -5974,7 +5987,7 @@ class AppState:
         self.reader = VolkswagenReader()
         self.usage = UsageLimiter()
         self.verified_app_version = os.getenv(
-            "VERIFIED_APP_VERSION", "4.8.1"
+            "VERIFIED_APP_VERSION", "4.12.2"
         ).strip()
         self.priority_lock = threading.Lock()
         self.priority_waiters = 0
