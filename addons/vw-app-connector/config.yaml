@@ -36,6 +36,7 @@ options:
   background_error_retry_seconds: 900
   background_transient_backoff_max_seconds: 7200
   source_stale_after_minutes: 60
+  charging_source_stale_after_minutes: 15
   background_daily_limit: 180
   action_min_interval_seconds: 60
   action_daily_limit: 20
@@ -74,6 +75,7 @@ schema:
   background_error_retry_seconds: int(60,)
   background_transient_backoff_max_seconds: int(60,)
   source_stale_after_minutes: int(1,)
+  charging_source_stale_after_minutes: int(1,)
   background_daily_limit: int(1,)
   action_min_interval_seconds: int(0,)
   action_daily_limit: int(1,)

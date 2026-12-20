@@ -38,6 +38,8 @@ reserves the exact text `None` for an unknown value.
 The diagnostic binary sensor **Vehicle data outdated** turns on when the
 Volkswagen app reports vehicle data at least 60 minutes old by default
 (`SOURCE_STALE_AFTER_MINUTES`, or `source_stale_after_minutes` in the HA app).
+During active charging the warning defaults to 15 minutes
+(`CHARGING_SOURCE_STALE_AFTER_MINUTES`, or `charging_source_stale_after_minutes`).
 The connector can still be healthy and successfully read that older data. This
 warning alone does not identify a vehicle fault or a 12-V battery problem.
 The sensor uses the regular on/off display instead of HA's "Problem" class.

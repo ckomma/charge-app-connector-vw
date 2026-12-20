@@ -23,6 +23,8 @@ Optional but common:
   after repeated stale/unavailable Volkswagen app states.
 - `source_stale_after_minutes`: controls when the app-reported vehicle-data age
   is exposed as stale and no longer clears that pause.
+- `charging_source_stale_after_minutes`: earlier warning during active charging
+  (default 15 minutes). The lower of the two thresholds applies.
 
 ## Smoke Test
 

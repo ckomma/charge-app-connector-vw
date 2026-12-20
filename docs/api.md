@@ -67,7 +67,22 @@ range when available. If the overview shows numeric `0%` while charge details
 show `--`, the overview value is used; numeric detail values remain
 authoritative.
 
+During active charging, `sourceAgeMinutes` includes elapsed time since the
+read. `syncAgeMinutes` retains the age reported by the app. At 15 minutes
+by default, `sourceStale` warns consumers without triggering a shared pause
+until the general threshold is reached.
+
 ### `GET /details`
+
+The connector looks for the vehicle health report on the overview or under
+Service. Climate, vehicle report and departure times are read independently. Check
+`sectionErrors` for `climate`, `report` or `departures` before using those
+fields. A partial read updates the available sections, reports
+`DETAIL_DATA_PARTIAL` in health and does not copy missing fields from older
+observations. Identical partial failures extend the retry interval from one
+hour up to the normal detail interval. Complete navigation failures
+(`UI_PARSE`) back off independently per cache, normally from 15 minutes to
+two hours. A successful read clears that sequence.
 
 Returns target temperature, automatic window heating, front climate zones,
 odometer, service and oil-service intervals, warning status, structured vehicle
@@ -376,6 +391,12 @@ Other caches keep waiting. Writes remain blocked until a vehicle overview
 is recognized. Daily budgets, pacing, cooldowns, minimum intervals and
 other backoffs still apply. When already signed in this requests a normal
 early charge refresh. No credentials are entered and no vehicle command is sent.
+
+Once the vehicle overview confirms a new sign-in, location and details each
+queue one read. These requests survive a restart until admitted. Under budget
+pressure their next attempt uses the shorter charge interval for pacing,
+retaining the full cost, daily limits, charge reserve, minimum spacing and
+cooldown. Repeated successful overview reads do not requeue them.
 
 ### `POST /admin/refresh/charge`
 

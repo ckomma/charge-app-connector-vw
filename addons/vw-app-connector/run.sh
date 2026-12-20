@@ -22,6 +22,7 @@ export BACKGROUND_MIN_INTERVAL_SECONDS="$(opt background_min_interval_seconds "3
 export BACKGROUND_ERROR_RETRY_SECONDS="$(opt background_error_retry_seconds "900")"
 export BACKGROUND_TRANSIENT_BACKOFF_MAX_SECONDS="$(opt background_transient_backoff_max_seconds "7200")"
 export SOURCE_STALE_AFTER_MINUTES="$(opt source_stale_after_minutes "60")"
+export CHARGING_SOURCE_STALE_AFTER_MINUTES="$(opt charging_source_stale_after_minutes "15")"
 export BACKGROUND_DAILY_LIMIT="$(opt background_daily_limit "180")"
 export ACTION_MIN_INTERVAL_SECONDS="$(opt action_min_interval_seconds "60")"
 export ACTION_DAILY_LIMIT="$(opt action_daily_limit "20")"

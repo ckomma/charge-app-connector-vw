@@ -34,6 +34,10 @@ LOG = logging.getLogger("vw-app-connector")
 T = TypeVar("T")
 
 
+def charging_stale_minutes() -> int:
+    return max(1, int(os.getenv("CHARGING_SOURCE_STALE_AFTER_MINUTES", "15")))
+
+
 class ActionPriority(RuntimeError):
     pass
 
@@ -185,6 +189,7 @@ class UsageLimiter:
         reserve: Callable[[], int] | None = None,
         budget_name: str = "",
         schedule: Callable[[], dict[str, tuple[int, float]]] | None = None,
+        after_login: bool = False,
     ) -> None:
         while True:
             with self.lock:
@@ -214,6 +219,11 @@ class UsageLimiter:
                     factor = max(1.0, demand / max(1, remaining - 2))
                     last = float(self.state["backgroundLastByName"].get(budget_name, 0))
                     interval = intervals[budget_name][1]
+                    # A failed pre-login attempt should not postpone recovery
+                    # for an entire location or detail cycle. Pace one attempt
+                    # like a charge read, retaining its full cost and reserve.
+                    if after_login and budget_name in ("location", "details"):
+                        interval = min(interval, intervals["charge"][1])
                     wait = last + max(1.0, interval) * factor - now
                     if factor > 1 and last and wait > 0:
                         raise TransientEndpointState(
@@ -459,6 +469,8 @@ class DetailData:
     refreshRequested: bool = False
     refreshStartedAt: str = ""
     retryInSeconds: int = 0
+    sectionErrors: dict[str, str] | None = None
+    partialReadCount: int = 0
 
 
 @dataclass
@@ -561,6 +573,7 @@ class VolkswagenReader:
     CLIMATE_SETTINGS_LABELS = ("Einstellungen", "Settings")
     BATTERY_CLIMATE_SWITCH = "ClimatisationWithoutExternalPowerEnabled"
     BATTERY_CLIMATE_SAVE = "climatisationSettingsTrailing"
+    MAP_TAB_LABELS = ("Karte Tab", "Map Tab", "Navigation Tab")
     CAR_LOCATE_LABELS = (
         "Car Locate Button",
         "Find vehicle",
@@ -581,6 +594,7 @@ class VolkswagenReader:
         "Auto unlock",
         "Automatically release AC connector",
     )
+    SERVICE_TAB_LABELS = ("Service Tab", "Tab Service", "Service, Tab")
     VEHICLE_REPORT_LABELS = (
         "Fahrzeugzustandsbericht.",
         "Fahrzeugzustandsbericht",
@@ -1869,7 +1883,7 @@ class VolkswagenReader:
         ignored = {
             "Route",
             "Share",
-            "Navigation Tab",
+            *cls.MAP_TAB_LABELS,
             "Google Map",
             "Google Maps",
             "Map Back Button",
@@ -3008,7 +3022,7 @@ class VolkswagenReader:
             )
             self.raise_for_location_state(root)
             vehicle_name = self.parse_vehicle_name(root)
-            x, y = self.described_node_center(root, "Navigation Tab")
+            x, y = self.tab_center(root, self.MAP_TAB_LABELS)
             self.shell("input", "tap", str(x), str(y))
             time.sleep(self.detail_wait)
             map_root = self.wait_for_car_locate_button("vw-location-map.xml")
@@ -4013,6 +4027,33 @@ class VolkswagenReader:
             observedAt=datetime.now().astimezone().isoformat(timespec="seconds"),
         )
 
+        result.sectionErrors = {}
+        sections = (
+            ("climate", self.read_climate_section),
+            ("report", self.read_report_section),
+            ("departures", self.read_departure_section),
+        )
+        for name, read in sections:
+            try:
+                read(result)
+            except TransientEndpointState as exc:
+                if exc.reason == "APP_INTERACTION_REQUIRED":
+                    raise
+                result.sectionErrors[name] = exc.reason
+            except (ActionPriority, UsageLimit):
+                raise
+            except (RuntimeError, ValueError) as exc:
+                category = self.error_category(exc)
+                if category in ("ADB", "RATE_LIMIT"):
+                    raise
+                result.sectionErrors[name] = category
+        if len(result.sectionErrors) == len(sections):
+            raise TransientEndpointState("UI_PARSE", "No detail section could be read")
+        if result.sectionErrors:
+            LOG.warning("Partial details: %s", result.sectionErrors)
+        return result
+
+    def read_climate_section(self, result: DetailData) -> None:
         self.launch()
         climate = self.open_climate()
         result.targetTemperatureC = self.parse_target_temperature(climate)
@@ -4061,10 +4102,12 @@ class VolkswagenReader:
                 pass
             result.capabilities[capability] = getattr(result, attribute) is not None
 
+    def read_report_section(self, result: DetailData) -> None:
         report = self.open_vehicle_report()
         self.parse_vehicle_report(report, result)
         self.collect_battery_health(report, result)
 
+    def read_departure_section(self, result: DetailData) -> None:
         self.launch()
         departure = self.open_departure_times()
         result.departureTimes = self.parse_departure_times(departure)
@@ -4084,12 +4127,44 @@ class VolkswagenReader:
                 re.IGNORECASE | re.DOTALL,
             )
         )
-        return result
+
+    @classmethod
+    def tab_center(cls, root: ET.Element, labels: tuple[str, ...]) -> tuple[int, int]:
+        # Only the navigation tab, never a service request or the vehicle card.
+        tabs = {label.casefold() for label in labels}
+        for node in root.iter():
+            if any(node.get(key, "").strip().casefold() in tabs for key in ("text", "content-desc")):
+                center = cls.node_center(node)
+                if center:
+                    return center
+        raise RuntimeError(f"Volkswagen tab not found: {labels[0]}")
+
+    def report_from_service_tab(self, overview: ET.Element) -> tuple[int, int]:
+        x, y = self.tab_center(overview, self.SERVICE_TAB_LABELS)
+        self.shell("input", "tap", str(x), str(y))
+        time.sleep(self.detail_wait)
+        deadline = time.monotonic() + self.ui_update_timeout
+        while True:
+            service = self.dump_ui_with_overlay_recovery("vw-service.xml")
+            self.raise_for_rate_limit_state(service)
+            self.raise_for_lockout_state(service)
+            self.raise_for_overview_interaction(service)
+            try:
+                return self.vehicle_report_center(service)
+            except RuntimeError:
+                if time.monotonic() >= deadline:
+                    raise TransientEndpointState(
+                        "VEHICLE_REPORT_UNAVAILABLE", "No vehicle health report on Service tab"
+                    ) from None
+                time.sleep(0.5)
 
     def open_vehicle_report(self) -> ET.Element:
         self.launch()
-        overview = self.open_overview(self.VEHICLE_REPORT_LABELS)
-        x, y = self.vehicle_report_center(overview)
+        overview = self.open_overview(self.VEHICLE_REPORT_LABELS + self.SERVICE_TAB_LABELS)
+        try:
+            x, y = self.vehicle_report_center(overview)
+        except RuntimeError:
+            x, y = self.report_from_service_tab(overview)
         self.shell("input", "tap", str(x), str(y))
         time.sleep(self.detail_wait)
         deadline = time.monotonic() + self.ui_update_timeout
@@ -5136,6 +5211,7 @@ class BackgroundTransientBackoff:
         self.max_seconds = max(self.base_seconds, max_seconds)
         self.jitter_ratio = max(0.0, min(jitter_ratio, 0.5))
         self._probe = threading.local()
+        self.on_login_recovered: Callable[[], None] | None = None
         self.lock = threading.Lock()
         self.state: dict[str, object] = {
             "failureCount": 0,
@@ -5151,6 +5227,11 @@ class BackgroundTransientBackoff:
             self.state["failureCount"] = max(0, int(value["failureCount"]))
             self.state["reason"] = str(value.get("reason", ""))
             self.state["loginRequired"] = bool(value.get("loginRequired", False))
+            pending = value.get("loginRecovery", [])
+            if isinstance(pending, list):
+                self.state["loginRecovery"] = [
+                    name for name in ("location", "details") if name in pending
+                ]
             self.state["nextAttemptAt"] = float(value.get("nextAttemptAt", 0.0))
             self.state["lastFailureAt"] = str(value.get("lastFailureAt", ""))
             if self.state["reason"] == "SOURCE_DATA_STALE":
@@ -5213,9 +5294,23 @@ class BackgroundTransientBackoff:
             if not self.state.get("loginRequired"):
                 return
             self.state["loginRequired"] = False
+            self.state["loginRecovery"] = ["location", "details"]
             if self.state["reason"] == "LOGIN_REQUIRED":
                 self.state.update(failureCount=0, reason="", nextAttemptAt=0.0, lastFailureAt="")
             self._save()
+        if self.on_login_recovered:
+            self.on_login_recovered()
+
+    def recovery_pending(self, name: str) -> bool:
+        with self.lock:
+            return not self.state.get("loginRequired") and name in self.state.get("loginRecovery", [])
+
+    def recovery_admitted(self, name: str) -> None:
+        with self.lock:
+            pending = self.state.get("loginRecovery")
+            if isinstance(pending, list) and name in pending:
+                pending.remove(name)
+                self._save()
 
     def _record_failure_locked(self, reason: str) -> None:
         count = int(self.state["failureCount"]) + 1
@@ -5338,6 +5433,19 @@ class RestMode:
         return True
 
 
+def current_charge_freshness(value: VehicleData) -> VehicleData:
+    """Age an active charge between reads without mutating the saved observation."""
+    if value.status != "C" or not value.sourceObservedAt:
+        return value
+    try:
+        elapsed = datetime.now().astimezone() - datetime.fromisoformat(value.sourceObservedAt)
+    except (TypeError, ValueError):
+        return value
+    age = max(value.sourceAgeMinutes or 0, int(elapsed.total_seconds() // 60))
+    threshold = min(charging_stale_minutes(), int(os.getenv("SOURCE_STALE_AFTER_MINUTES", "60")))
+    return replace(value, sourceAgeMinutes=age, sourceStale=value.sourceStale or age >= threshold)
+
+
 class BackgroundCache(Generic[T]):
     ACTIVITY_FIELDS = ("refreshing", "refreshRequested", "refreshStartedAt", "retryInSeconds")
 
@@ -5377,6 +5485,7 @@ class BackgroundCache(Generic[T]):
         self.early_refresh_requested = False
         self.login_probe_requested = False
         self.next_attempt_monotonic = 0.0
+        self.recovery_wakeup = threading.Event()
         self.wakeup = threading.Event()
         self.initial_delay = initial_delay
         self.error_retry_interval = error_retry_interval
@@ -5389,6 +5498,8 @@ class BackgroundCache(Generic[T]):
         self.clears_shared_backoff = clears_shared_backoff
         self.error_retry_intervals = error_retry_intervals or {}
         self.last_read_error_category = ""
+        self.navigation_error = ""
+        self.navigation_failures = 0
         self._load_persisted()
         if auto_refresh:
             self.start_worker()
@@ -5439,7 +5550,7 @@ class BackgroundCache(Generic[T]):
 
     def _worker(self) -> None:
         if self.initial_delay and self.value is None:
-            time.sleep(self.initial_delay)
+            self.recovery_wakeup.wait(self.initial_delay)
             self.wakeup.clear()
         while True:
             now = time.monotonic()
@@ -5480,6 +5591,15 @@ class BackgroundCache(Generic[T]):
 
     def trigger(self) -> None:
         self.wakeup.set()
+
+    def request_login_recovery(self) -> None:
+        with self.lock:
+            if self.last_error_category in ("LOGIN_REQUIRED", "UI_PARSE", "BACKGROUND_BUDGET_PACED"):
+                self.next_attempt_monotonic = 0.0
+                self.navigation_error = ""
+                self.navigation_failures = 0
+        self.request_early_refresh()
+        self.recovery_wakeup.set()
 
     def request_early_refresh(self, *, login_probe: bool = False) -> dict[str, object]:
         with self.lock:
@@ -5592,6 +5712,8 @@ class BackgroundCache(Generic[T]):
                 self.last_error = ""
                 self.last_error_category = ""
                 self.last_read_error_category = ""
+                self.navigation_error = ""
+                self.navigation_failures = 0
                 self.next_attempt_monotonic = 0.0
             self._save_persisted(value)
             self.update_shared_backoff(value)
@@ -5632,6 +5754,22 @@ class BackgroundCache(Generic[T]):
                 retry_interval = self.error_retry_intervals.get(
                     category, self.error_retry_interval
                 )
+                if category == "UI_PARSE":
+                    # Count consecutive identical navigation failures per cache.
+                    signature = str(exc)
+                    if signature != self.navigation_error:
+                        self.navigation_failures = 0
+                    self.navigation_error = signature
+                    self.navigation_failures += 1
+                    retry_interval = min(
+                        max(retry_interval, 7200),
+                        retry_interval * 2 ** min(20, self.navigation_failures - 1),
+                    )
+                elif category not in (
+                    "BACKGROUND_BUDGET_PACED", "BACKGROUND_BUDGET_RESERVED", "TRIP_REFRESH_PENDING",
+                ):
+                    self.navigation_error = ""
+                    self.navigation_failures = 0
                 explicit_retry = getattr(exc, "retry_after_seconds", None)
                 if explicit_retry is not None:
                     retry_interval = max(1.0, explicit_retry)
@@ -5661,6 +5799,8 @@ class BackgroundCache(Generic[T]):
 
     def get(self, *, trigger_refresh: bool = True) -> T:
         value = self._get_value(trigger_refresh=trigger_refresh)
+        if isinstance(value, VehicleData):
+            value = current_charge_freshness(value)
         return replace(value, **self.activity())
 
     def _get_value(self, *, trigger_refresh: bool = True) -> T:
@@ -5914,6 +6054,8 @@ class AppState:
         stale_after_minutes: int,
         energy_protection_last_seen_at: str = "",
     ) -> VehicleData:
+        if value.status == "C":
+            stale_after_minutes = min(stale_after_minutes, charging_stale_minutes())
         value.sourceAgeMinutes = value.syncAgeMinutes
         value.sourceFreshnessKnown = value.sourceAgeMinutes is not None
         value.sourceStale = (
@@ -6025,10 +6167,14 @@ class AppState:
                             exc.reason
                         )
                         raise
+                recovering = budget_name in ("details", "location") and (
+                    self.background_backoff.recovery_pending(budget_name)
+                )
                 self.usage.acquire_background(
                     cost,
                     yield_to=yield_background,
                     reserve=self.charge_budget_reserve if reserve_charge_budget else None,
+                    **({"after_login": True} if recovering else {}),
                     **({"budget_name": budget_name, "schedule": self.background_schedule}
                        if budget_name else {}),
                 )
@@ -6037,6 +6183,8 @@ class AppState:
                     with rest.lock if rest is not None else nullcontext():
                         if rest is not None and rest.paused:
                             raise ActionPriority("Background refresh paused manually")
+                        if recovering:
+                            self.background_backoff.recovery_admitted(budget_name)
                         return loader()
                 except VolkswagenRateLimit as exc:
                     self.usage.record_rate_limit(exc.reason)
@@ -6055,6 +6203,19 @@ class AppState:
         interval = self.background_schedule()["charge"][1]
         return min(2, math.ceil(UsageLimiter.seconds_until_midnight(time.time()) / interval))
 
+    @staticmethod
+    def annotate_details(value: DetailData, previous: DetailData | None) -> DetailData:
+        if value.sectionErrors:
+            repeated = previous is not None and previous.sectionErrors == value.sectionErrors
+            value.partialReadCount = 1 + (previous.partialReadCount if repeated else 0)
+        return value
+
+    @staticmethod
+    def detail_interval(value: DetailData | None, normal: float) -> float:
+        if not value or not value.sectionErrors:
+            return normal
+        return min(normal, 3600 * 2 ** min(8, max(0, value.partialReadCount - 1)))
+
     def background_schedule(self) -> dict[str, tuple[int, float]]:
         schedule = dict(self.background_intervals)
         charge = getattr(self, "charge", None)
@@ -6063,6 +6224,8 @@ class AppState:
                 value = charge.value
             schedule["charge"] = (1, max(1.0, charge.interval(value)))
         details = getattr(self, "details", None)
+        if isinstance(details, BackgroundCache):
+            schedule["details"] = (3, details.interval(details.value))
         if getattr(details, "last_read_error_category", "") == "VEHICLE_REPORT_NOT_READY":
             # Give an empty report a paced recovery attempt, rather than
             # excluding it for the full normal 12-hour details interval.
@@ -6157,10 +6320,16 @@ class AppState:
             prepare_value=annotate_charge,
             shared_backoff=self.background_backoff,
             shared_backoff_reason=lambda value: (
-                "SOURCE_DATA_STALE" if value.sourceStale else ""
+                # A stricter warning during charging must not strand the other
+                # caches behind a shared pause on every successful read.
+                "SOURCE_DATA_STALE" if value.sourceStale and (
+                    value.sourceAgeMinutes is not None
+                    and value.sourceAgeMinutes >= source_stale_after_minutes
+                ) else ""
             ),
             clears_shared_backoff=lambda value: (
-                value.sourceAgeMinutes is not None and not value.sourceStale
+                value.sourceAgeMinutes is not None
+                and value.sourceAgeMinutes < source_stale_after_minutes
             ),
             on_refresh_state=lambda: self._refresh_state_updated("charge"),
         )
@@ -6197,8 +6366,9 @@ class AppState:
                 self.reader.read_details, 3, priority=True, reserve_charge_budget=True,
                 budget_name="details",
             ),
-            lambda _: detail_interval,
+            lambda value: self.detail_interval(value, detail_interval),
             DetailData,
+            prepare_value=self.annotate_details,
             rest_mode=self.rest_mode,
             initial_delay=600,
             error_retry_interval=error_retry_interval,
@@ -6243,6 +6413,8 @@ class AppState:
         # connection event missed while the connector was stopped does not
         # wait for the full idle interval. Existing usage protection remains
         # authoritative inside the background worker.
+        self.background_backoff.on_login_recovered = self.queue_login_recovery
+        self.queue_login_recovery()
         self.charge.request_early_refresh()
 
         self.mqtt = MqttPublisher.from_environment(self.mqtt_state)
@@ -6251,6 +6423,11 @@ class AppState:
         self.action_jobs = ActionJobManager(self.action)
         if self.latest_trip is not None:
             self.latest_trip.start_worker()
+
+    def queue_login_recovery(self) -> None:
+        for cache in (self.location, self.details):
+            if self.background_backoff.recovery_pending(cache.name):
+                cache.request_login_recovery()
 
     def latest_trip_data(self) -> TripData:
         if self.latest_trip is None:
@@ -7181,6 +7358,7 @@ class AppState:
         )
         charge_value = self.charge.value
         if isinstance(charge_value, VehicleData):
+            charge_value = current_charge_freshness(charge_value)
             value.vehicleSourceAgeMinutes = charge_value.sourceAgeMinutes
             value.vehicleSourceFreshnessKnown = charge_value.sourceFreshnessKnown
             value.vehicleSourceStale = charge_value.sourceStale
@@ -7277,6 +7455,11 @@ class AppState:
             add_status_reason("APP_INTERACTION_REQUIRED")
             if value.status == "ok":
                 value.status = "degraded"
+        section_errors = getattr(getattr(self.details, "value", None), "sectionErrors", None)
+        if section_errors:
+            add_status_reason("DETAIL_DATA_PARTIAL")
+            if "VEHICLE_REPORT_NOT_READY" in section_errors.values():
+                add_status_reason("VEHICLE_REPORT_NOT_READY")
         for name, cache in (
             ("DETAIL", self.details), ("LOCATION", self.location),
             ("TRIP", getattr(self, "latest_trip", None)),
