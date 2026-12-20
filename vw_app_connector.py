@@ -83,6 +83,7 @@ class ActionQuarantined(RuntimeError):
     def __init__(self, reason: str, app_version: str, verified_version: str) -> None:
         super().__init__(reason)
         self.reason = reason
+        self.category = reason if reason in ("REST_MODE_PAUSED", "LOGIN_REQUIRED") else "APP_VERSION"
         self.app_version = app_version
         self.verified_version = verified_version
 
@@ -516,6 +517,7 @@ class HealthData:
     appVersion: str = ""
     verifiedAppVersion: str = ""
     appVersionVerified: bool = True
+    loginRequired: bool = False
     actionAvailable: bool = True
     actionBlockedReason: str = ""
     phoneBatteryLevel: int | None = None
@@ -983,6 +985,28 @@ class VolkswagenReader:
         except RuntimeError:
             return self.shell("cat", fallback_path, timeout=timeout)
 
+    login_guard: BackgroundTransientBackoff | None = None
+
+    def check_login_screen(self, root: ET.Element) -> None:
+        # Match the complete welcome screen, never a single sign-in link.
+        labels = {
+            " ".join(node.get(key, "").casefold().split()).rstrip(".!")
+            for node in root.iter() if node.get("package") == self.package
+            for key in ("text", "content-desc")
+        }
+        if not (
+            {"willkommen bei volkswagen", "anmelden", "registrieren"} <= labels
+            or ("welcome to volkswagen" in labels
+                and labels.intersection({"log in", "sign in", "login"})
+                and labels.intersection({"register", "sign up", "create account"}))
+        ):
+            return
+        if self.login_guard is not None:
+            self.login_guard.record_failure_unless_active("LOGIN_REQUIRED")
+        raise TransientVolkswagenState(
+            "LOGIN_REQUIRED", "Sign in to the Volkswagen app on the connector phone"
+        )
+
     def dump_ui(self, remote_name: str, compressed: bool = False) -> ET.Element:
         remote_path, _ = self.ui_dump_paths(remote_name)
         last_error: Exception | None = None
@@ -999,6 +1023,7 @@ class VolkswagenReader:
                 if attempt == 0:
                     time.sleep(1)
             else:
+                self.check_login_screen(root)
                 self.raise_for_feedback_prompt(root)
                 return root
         assert last_error is not None
@@ -1097,6 +1122,8 @@ class VolkswagenReader:
                 self.raise_for_lockout_state(overview)
                 try:
                     self.range_tile_center(overview)
+                    if self.login_guard is not None:
+                        self.login_guard.confirm_overview()
                     saw_overview = True
                     if not required_prefixes:
                         return overview
@@ -2657,6 +2684,9 @@ class VolkswagenReader:
     @contextmanager
     def screen_session(self):
         with self.operation_lock:
+            if (self.login_guard is not None and self.login_guard.login_required
+                    and self.login_guard.retry_in_seconds() > 0):
+                raise TransientVolkswagenState("LOGIN_REQUIRED", "Waiting for Volkswagen sign-in")
             self.wake_screen()
             try:
                 yield
@@ -5119,6 +5149,7 @@ class BackgroundTransientBackoff:
             value = json.loads(self.path.read_text(encoding="utf-8"))
             self.state["failureCount"] = max(0, int(value["failureCount"]))
             self.state["reason"] = str(value.get("reason", ""))
+            self.state["loginRequired"] = bool(value.get("loginRequired", False))
             self.state["nextAttemptAt"] = float(value.get("nextAttemptAt", 0.0))
             self.state["lastFailureAt"] = str(value.get("lastFailureAt", ""))
             if self.state["reason"] == "SOURCE_DATA_STALE":
@@ -5156,6 +5187,21 @@ class BackgroundTransientBackoff:
         with self.lock:
             return max(0.0, float(self.state["nextAttemptAt"]) - time.time())
 
+    @property
+    def login_required(self) -> bool:
+        with self.lock:
+            return bool(self.state.get("loginRequired"))
+
+    def confirm_overview(self) -> None:
+        # Expiring a timer or resolving a transport error cannot prove login.
+        with self.lock:
+            if not self.state.get("loginRequired"):
+                return
+            self.state["loginRequired"] = False
+            if self.state["reason"] == "LOGIN_REQUIRED":
+                self.state.update(failureCount=0, reason="", nextAttemptAt=0.0, lastFailureAt="")
+            self._save()
+
     def _record_failure_locked(self, reason: str) -> None:
         count = int(self.state["failureCount"]) + 1
         # Successfully read old data is not a failed app request. Recheck at
@@ -5166,6 +5212,9 @@ class BackgroundTransientBackoff:
         if self.jitter_ratio:
             delay *= random.uniform(1 - self.jitter_ratio, 1 + self.jitter_ratio)
             delay = min(limit, delay)
+        if reason == "LOGIN_REQUIRED":
+            self.state["loginRequired"] = True
+            delay = max(self.base_seconds, 1800)
         self.state.update(
             {
                 "failureCount": count,
@@ -5185,6 +5234,9 @@ class BackgroundTransientBackoff:
     def record_failure_unless_active(self, reason: str) -> bool:
         with self.lock:
             if float(self.state["nextAttemptAt"]) > time.time():
+                if reason == "LOGIN_REQUIRED" and not self.state.get("loginRequired"):
+                    self.state["loginRequired"] = True
+                    self._save()
                 return False
             self._record_failure_locked(reason)
             return True
@@ -5591,6 +5643,12 @@ class BackgroundCache(Generic[T]):
                 error="Manual rest mode" if rest.paused else "Awaiting fresh data after rest mode",
                 errorCategory="REST_MODE_PAUSED" if rest.paused else "REST_MODE_RESUMING",
             )
+        if self.shared_backoff is not None and self.shared_backoff.login_required:
+            return replace(
+                value if value is not None else self.empty_factory(),
+                stale=True, errorCategory="LOGIN_REQUIRED",
+                error="Sign in to the Volkswagen app on the connector phone",
+            )
         if value is None:
             if self.auto_refresh and trigger_refresh:
                 self.trigger()
@@ -5759,7 +5817,7 @@ class ActionJobManager:
                 )
             except Exception as exc:
                 category = (
-                    "APP_VERSION"
+                    exc.category
                     if isinstance(exc, ActionQuarantined)
                     else VolkswagenReader.error_category(exc)
                 )
@@ -6024,6 +6082,7 @@ class AppState:
             base_seconds=error_retry_interval,
             max_seconds=transient_backoff_max,
         )
+        self.reader.login_guard = self.background_backoff
         self.background_preflight_lock = threading.Lock()
 
         charge_interval = ChargeRefreshInterval(charging_interval, idle_interval)
@@ -6709,6 +6768,9 @@ class AppState:
             raise ActionQuarantined("REST_MODE_PAUSED", "", self.verified_app_version)
         if not self.is_write_action(name):
             return
+        guard = getattr(self, "background_backoff", None)
+        if isinstance(guard, BackgroundTransientBackoff) and guard.login_required:
+            raise ActionQuarantined("LOGIN_REQUIRED", app_version or "", self.verified_app_version)
         actual = (
             app_version
             if app_version is not None
@@ -7095,6 +7157,10 @@ class AppState:
             value.vehicleEnergyProtectionNoticeCount = notice_count
         background_backoff = getattr(self, "background_backoff", None)
         if isinstance(background_backoff, BackgroundTransientBackoff):
+            value.loginRequired = background_backoff.login_required
+            if value.loginRequired and not value.restModePaused:
+                value.actionAvailable = False
+                value.actionBlockedReason = "LOGIN_REQUIRED"
             backoff = background_backoff.snapshot()
             value.backgroundBackoffSeconds = int(backoff["seconds"])
             value.backgroundBackoffReason = str(backoff["reason"])
@@ -7117,14 +7183,18 @@ class AppState:
             if reason and reason not in status_reasons:
                 status_reasons.append(reason)
 
+        if value.loginRequired:
+            add_status_reason("LOGIN_REQUIRED")
         if self.charge.value is None:
             add_status_reason("CHARGE_DATA_UNAVAILABLE")
         if value.adbState != "device":
             add_status_reason("ADB_UNAVAILABLE")
-        if status_reasons:
+        if self.charge.value is None or value.adbState != "device":
             value.status = "error"
         else:
-            if self.charge.last_error:
+            if self.charge.last_error and (
+                value.loginRequired or getattr(self.charge, "last_error_category", "") != "LOGIN_REQUIRED"
+            ):
                 add_status_reason(
                     str(
                         getattr(self.charge, "last_error_category", "")
@@ -7359,8 +7429,9 @@ class RequestHandler(BaseHTTPRequestHandler):
             self.send_json(
                 {
                     "error": ("Resume manual rest mode before app actions" if exc.reason == "REST_MODE_PAUSED"
+                              else "Sign in to the Volkswagen app on the connector phone" if exc.reason == "LOGIN_REQUIRED"
                               else "Vehicle actions are quarantined for this app version"),
-                    "errorCategory": "REST_MODE_PAUSED" if exc.reason == "REST_MODE_PAUSED" else "APP_VERSION",
+                    "errorCategory": exc.category,
                     "reason": exc.reason,
                     "appVersion": exc.app_version,
                     "verifiedAppVersion": exc.verified_version,

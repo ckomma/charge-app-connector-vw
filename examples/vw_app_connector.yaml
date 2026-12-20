@@ -102,6 +102,8 @@ rest:
           - appVersion
           - verifiedAppVersion
           - appVersionVerified
+          - loginRequired
+          - statusReasons
           - actionAvailable
           - actionBlockedReason
           - phoneBatteryLevel
@@ -369,6 +371,12 @@ template:
           {{ state_attr('sensor.volkswagen_app_connector', 'phoneBatteryLevel') is number }}
 
   - binary_sensor:
+      - name: "Volkswagen App Login Required"
+        unique_id: volkswagen_app_login_required
+        device_class: problem
+        state: "{{ state_attr('sensor.volkswagen_app_connector', 'loginRequired') is true }}"
+        availability: "{{ state_attr('sensor.volkswagen_app_connector', 'loginRequired') is boolean }}"
+
       - name: "Volkswagen App Connector Problem"
         unique_id: volkswagen_app_connector_problem
         device_class: problem

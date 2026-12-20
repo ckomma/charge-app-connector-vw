@@ -869,6 +869,14 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(mqtt.client.username, "connector")
         self.assertEqual(mqtt.client.password, "secret")
 
+        login_config = next(
+            json.loads(call[0][1]) for call in mqtt.client.published
+            if call[0][0].endswith("/login_required/config")
+        )
+        self.assertEqual(login_config["device_class"], "problem")
+        self.assertEqual(login_config["state_topic"], "vw_app_connector/health")
+        self.assertIn("loginRequired", login_config["value_template"])
+
         health_config_call = next(
             call for call in mqtt.client.published
             if call[0][0] == "homeassistant/sensor/vw-app-connector/connector_status/config"

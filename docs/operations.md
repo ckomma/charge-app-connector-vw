@@ -144,6 +144,23 @@ authoritative and may still suppress that refresh.
 
 ## Diagnostics
 
+### Sign-in required
+
+When the Volkswagen welcome page offers both sign-in and registration,
+the connector reports `LOGIN_REQUIRED` in `/health.statusReasons` and sets
+`loginRequired=true`. The app version can still be verified. Vehicle writes
+are blocked before queuing or spending action budget. Cached readings are
+stale. Home Assistant can use the MQTT login problem entity or the REST
+example's **Volkswagen App Login Required** binary sensor.
+
+Sign in manually on the connector phone. Never send credentials to the
+connector. Background reads share a pause of at least 30 minutes per
+detection (longer if the background error interval is longer). Existing
+rate limits, rest mode and usage budgets still apply. The lock survives
+restarts and timer expiry. A subsequent read that recognizes the vehicle
+range tile clears the sign-in lock automatically. Other restrictions remain
+in effect. Check the source timestamp separately after signing in.
+
 ### Recommendation cards and data-consent prompts
 
 Additional Volkswagen recommendation cards are left untouched when the required
