@@ -28,7 +28,9 @@ Optional but common:
 
 - `vehicle_sync_auto`: enable automatic vehicle sync during charging (default off).
   `vehicle_sync_age_minutes` defaults to 10, `vehicle_sync_min_seconds` to 900
-  and `vehicle_sync_daily_limit` to 6. Set the limit to zero to disable both modes.
+  and `vehicle_sync_daily_limit` to 48. This allowance is independent of the
+  action count. Set it to zero to disable both modes. Existing installations
+  with an explicit limit keep that value until changed.
   For independent charging detection, set `vehicle_sync_evcc_url` to the trusted
   local evcc state URL including /api/state and `vehicle_sync_loadpoint` to
   the one-based index assigned to the vehicle. Leave the URL empty for app status.

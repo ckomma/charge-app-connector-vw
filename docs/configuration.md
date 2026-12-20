@@ -41,7 +41,7 @@ the write-action quarantine.
 | `VEHICLE_SYNC_AUTO` | `false` | Opt into automatic vehicle wake-up while charging |
 | `VEHICLE_SYNC_AGE_MINUTES` | `10` | Minimum app data age for automatic sync |
 | `VEHICLE_SYNC_MIN_SECONDS` | `900` | Minimum interval between attempts, floor 300 |
-| `VEHICLE_SYNC_DAILY_LIMIT` | `6` | Combined manual and automatic attempts per local day, zero disables both |
+| `VEHICLE_SYNC_DAILY_LIMIT` | `48` | Independent of the action count. Combined manual and automatic attempts per local day, zero disables both |
 | `VEHICLE_SYNC_EVCC_URL` | empty | Optional trusted evcc state URL including /api/state |
 | `VEHICLE_SYNC_LOADPOINT` | `1` | One-based evcc loadpoint assigned to this vehicle |
 | `BACKGROUND_DAILY_LIMIT` | `180` | Weighted daily background budget; scarce budget stretches background schedules and optional reads preserve a short charge buffer |

@@ -385,8 +385,10 @@ requests the vehicle settings action **Synchronise now**. This can wake the
 vehicle and use battery energy. Supply `X-API-Key`. HTTP 202 indicates a queued
 or coalesced request. HTTP 409 reports a blocked request and reason.
 A manual request is allowed off charge. Both modes respect the verified app
-version, login, rest mode, cooldown, action limit and sync limits. Each admitted
-attempt including its checks consumes one action and one sync allowance, even
+version, login, rest mode, cooldown and minimum action spacing. Manual and
+automatic sync share a separate daily allowance (default 48). Exhausting the
+action budget does not block sync, and exhausting the sync budget does not
+block regular actions. Each admitted attempt uses one sync allowance, even
 if the app is already fresh or the button is unavailable. An exhausted
 background budget also prevents new attempts.
 

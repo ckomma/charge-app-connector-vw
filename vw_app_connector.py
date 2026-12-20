@@ -263,6 +263,14 @@ class UsageLimiter:
         return max(0.0, midnight.timestamp() - now)
 
     def acquire_action(self, cost: int = 1) -> None:
+        self._acquire_slot(cost)
+
+    def acquire_sync_slot(self) -> None:
+        # VehicleSync owns the daily allowance. Keep the shared spacing and
+        # cooldown even when all regular vehicle actions have been spent.
+        self._acquire_slot(0)
+
+    def _acquire_slot(self, cost: int) -> None:
         while True:
             with self.lock:
                 self._rollover()
@@ -274,13 +282,14 @@ class UsageLimiter:
                         f"Volkswagen rate-limit cooldown active for "
                         f"{round(cooldown - now)} seconds"
                     )
-                if used + cost > self.action_daily_limit:
+                if cost and used + cost > self.action_daily_limit:
                     raise UsageLimit("Volkswagen action daily budget exhausted")
                 wait = self.action_min_interval - (
                     now - float(self.state["lastActionAt"])
                 )
                 if wait <= 0:
-                    self.state["actionsUsed"] = used + cost
+                    if cost:
+                        self.state["actionsUsed"] = used + cost
                     self.state["lastActionAt"] = now
                     self._save()
                     return
@@ -6063,7 +6072,7 @@ class VehicleSync:
         self.busy = False
         self.auto = os.getenv("VEHICLE_SYNC_AUTO", "false").lower() in ("1", "true", "yes")
         self.interval = max(300, int(os.getenv("VEHICLE_SYNC_MIN_SECONDS", "900")))
-        self.limit = max(0, int(os.getenv("VEHICLE_SYNC_DAILY_LIMIT", "6")))
+        self.limit = max(0, int(os.getenv("VEHICLE_SYNC_DAILY_LIMIT", "48")))
         self.threshold = max(1, int(os.getenv("VEHICLE_SYNC_AGE_MINUTES", "10")))
         self.evcc = os.getenv("VEHICLE_SYNC_EVCC_URL", "").strip()
         self.loadpoint = max(1, int(os.getenv("VEHICLE_SYNC_LOADPOINT", "1")))
@@ -6150,9 +6159,6 @@ class VehicleSync:
             if automatic and (not self.auto or not self.due(self.app.charge.value)):
                 return {"status": "not_due"}
             self.check()
-            usage = self.app.usage.snapshot()
-            if usage["actionsUsed"] >= usage["actionsLimit"]:
-                return {"status": "blocked", "reason": "ACTION_LIMIT"}
             threading.Thread(target=self.run, args=(automatic,), daemon=True,
                              name="vehicle-sync").start()
             started = True
@@ -6185,7 +6191,7 @@ class VehicleSync:
             app._begin_action()
             try:
                 self.check()
-                app.usage.acquire_action()
+                app.usage.acquire_sync_slot()
                 info = self.snapshot()
                 cached = app.charge.value
                 baseline = (datetime.fromisoformat(cached.sourceObservedAt).timestamp()

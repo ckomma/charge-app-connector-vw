@@ -262,8 +262,6 @@ template:
              and sync.retryInSeconds == 0
              and state_attr('sensor.volkswagen_app_connector', 'actionAvailable') is true
              and state_attr('sensor.volkswagen_app_connector', 'usageCooldownSeconds') == 0
-             and state_attr('sensor.volkswagen_app_connector', 'usageActionsUsed') | int(0)
-               < state_attr('sensor.volkswagen_app_connector', 'usageActionsLimit') | int(0)
              and state_attr('sensor.volkswagen_app_connector', 'usageBackgroundUsed') | int(0)
                < state_attr('sensor.volkswagen_app_connector', 'usageBackgroundLimit') | int(0) }}
         press:

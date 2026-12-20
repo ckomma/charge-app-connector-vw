@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 from vw_app_connector import (
     ActionQuarantined, BackgroundCache, TransientEndpointState, VehicleData,
-    VehicleSync, VolkswagenReader, VolkswagenRateLimit,
+    UsageLimit, UsageLimiter, VehicleSync, VolkswagenReader, VolkswagenRateLimit,
 )
 
 
@@ -25,7 +25,7 @@ class VehicleSyncTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         env = patch.dict(os.environ, {"VEHICLE_SYNC_AUTO": "true", "VEHICLE_SYNC_EVCC_URL": "",
                                       "VEHICLE_SYNC_MIN_SECONDS": "900",
-                                      "VEHICLE_SYNC_DAILY_LIMIT": "6"})
+                                      "VEHICLE_SYNC_DAILY_LIMIT": "48"})
         env.start()
         self.addCleanup(env.stop)
         self.app = app = MagicMock()
@@ -85,7 +85,8 @@ class VehicleSyncTests(unittest.TestCase):
         self.assertEqual(saved.request()["reason"], "SYNC_INTERVAL")
         saved.limit = 1
         self.assertEqual(saved.request()["reason"], "SYNC_LIMIT")
-        self.app.usage.acquire_action.assert_called_once()
+        self.app.usage.acquire_action.assert_not_called()
+        self.app.usage.acquire_sync_slot.assert_called_once()
 
     def test_guardrails(self):
         for reason in ("REST_MODE_PAUSED", "LOGIN_REQUIRED", "APP_VERSION"):
@@ -134,3 +135,45 @@ class VehicleSyncTests(unittest.TestCase):
         expired = cache.get()
         self.assertTrue(expired.stale)
         self.assertEqual(expired.errorCategory, "BACKGROUND_BUDGET_PACED")
+
+    def test_separate_daily_allowances_both_directions(self):
+        path = self.sync.path.with_name("usage.json")
+        with patch.dict(os.environ, {"USAGE_STATE_FILE": str(path),
+                                     "ACTION_DAILY_LIMIT": "20", "ACTION_MIN_INTERVAL_SECONDS": "0"}):
+            del os.environ["VEHICLE_SYNC_DAILY_LIMIT"]
+            app = self.app
+            app.usage = UsageLimiter()
+            sync = VehicleSync(app, self.sync.path)
+            self.assertEqual(sync.limit, 48)
+            app.usage.acquire_action(20)
+            sync.save(used=47, day=UsageLimiter.today())
+            with patch("threading.Thread") as thread, patch("time.sleep"):
+                thread.return_value.start.side_effect = lambda: sync.run(False)
+                self.assertEqual(sync.request()["status"], "queued")
+            self.assertEqual(sync.snapshot()["state"], "confirmed")
+            restored = VehicleSync(app, sync.path)
+            self.assertEqual(restored.snapshot()["used"], 48)
+            self.assertEqual(restored.request(True)["reason"], "SYNC_LIMIT")
+            self.assertEqual(restored.request()["reason"], "SYNC_LIMIT")
+            self.assertEqual(UsageLimiter().snapshot()["actionsUsed"], 20)
+            with self.assertRaises(UsageLimit):
+                app.usage.acquire_action()
+            app.usage.action_daily_limit = 21
+            app.usage.acquire_action()
+            self.assertEqual(restored.snapshot()["used"], 48)
+
+    def test_shared_spacing_and_cooldown_without_action_debit(self):
+        with patch.dict(os.environ, {"USAGE_STATE_FILE": str(self.sync.path.with_name("usage.json")),
+                                     "ACTION_DAILY_LIMIT": "0", "ACTION_MIN_INTERVAL_SECONDS": "60"}):
+            usage = UsageLimiter()
+            usage.state["lastActionAt"] = time.time()
+            with patch("time.sleep", side_effect=InterruptedError):
+                with self.assertRaises(InterruptedError):
+                    usage.acquire_sync_slot()
+            usage.state["lastActionAt"] = 0
+            usage.acquire_sync_slot()
+            self.assertGreater(usage.state["lastActionAt"], 0)
+            usage.record_rate_limit("TOO_MANY_REQUESTS")
+            with self.assertRaises(UsageLimit):
+                usage.acquire_sync_slot()
+            self.assertEqual(usage.snapshot()["actionsUsed"], 0)

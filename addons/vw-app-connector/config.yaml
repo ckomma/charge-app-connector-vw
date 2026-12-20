@@ -40,7 +40,7 @@ options:
   vehicle_sync_auto: false
   vehicle_sync_age_minutes: 10
   vehicle_sync_min_seconds: 900
-  vehicle_sync_daily_limit: 6
+  vehicle_sync_daily_limit: 48
   vehicle_sync_evcc_url: ""
   vehicle_sync_loadpoint: 1
   background_daily_limit: 180
