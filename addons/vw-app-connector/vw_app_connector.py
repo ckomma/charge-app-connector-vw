@@ -191,6 +191,7 @@ class UsageLimiter:
         budget_name: str = "",
         schedule: Callable[[], dict[str, tuple[int, float]]] | None = None,
         after_login: bool = False,
+        event_refresh: bool = False,
     ) -> None:
         while True:
             with self.lock:
@@ -220,10 +221,9 @@ class UsageLimiter:
                     factor = max(1.0, demand / max(1, remaining - 2))
                     last = float(self.state["backgroundLastByName"].get(budget_name, 0))
                     interval = intervals[budget_name][1]
-                    # A failed pre-login attempt should not postpone recovery
-                    # for an entire location or detail cycle. Pace one attempt
-                    # like a charge read, retaining its full cost and reserve.
-                    if after_login and budget_name in ("location", "details"):
+                    # Pace recovery and event-triggered reads like a charge
+                    # read, retaining their full cost, spacing and reserve.
+                    if (after_login or event_refresh) and budget_name in ("location", "details"):
                         interval = min(interval, intervals["charge"][1])
                     wait = last + max(1.0, interval) * factor - now
                     if factor > 1 and last and wait > 0:
@@ -467,6 +467,7 @@ class DetailData:
     warnings: list[dict[str, str]] | None = None
     reportItems: list[dict[str, str]] | None = None
     reportSyncAge: str = ""
+    reportSourceAt: str = ""
     departureTimes: list[dict[str, object]] | None = None
     observedAt: str = ""
     error: str = ""
@@ -2400,6 +2401,9 @@ class VolkswagenReader:
             else "Meldungen vorhanden"
         )
         result.reportSyncAge = report_sync.group(1).strip() if report_sync else ""
+        result.reportSourceAt = report_source_time(
+            result.reportSyncAge, datetime.now().astimezone().isoformat(timespec="seconds")
+        )
         cls.parse_battery_health(root, result)
         if result.capabilities is None:
             result.capabilities = {}
@@ -6062,6 +6066,120 @@ class ActionJobManager:
                 self.pending.task_done()
 
 
+def report_source_time(label: str, observed: str) -> str:
+    """Approximate VW's report timestamp from a localized, rounded duration."""
+    match = re.fullmatch(
+        r"(?:vor\s+)?(?:(\d+)\s*(?:days?|tage?n?|d)\s*)?"
+        r"(?:(\d+)\s*(?:hours?|stunden?|std\.?|h)\s*)?"
+        r"(?:(\d+)\s*(?:minutes?|minuten?|min\.?|m)\s*)?(?:ago)?",
+        label.strip(), re.I,
+    )
+    if not match or not any(match.groups()):
+        return ""
+    days, hours, minutes = (int(x or 0) for x in match.groups())
+    try:
+        return (datetime.fromisoformat(observed) - timedelta(
+            days=days, hours=hours, minutes=minutes
+        )).isoformat(timespec="seconds")
+    except (ValueError, OverflowError):
+        return ""
+
+
+class RefreshEvents:
+    """Observe cached VW data and the optional meter. Queue all phone work."""
+
+    def __init__(self, sync: VehicleSync) -> None:
+        self.sync = sync
+        self.app = sync.app
+        self.events = dict(sync.data.get("events", {}))
+
+    def queue(self, name: str, reason: str) -> None:
+        cache = getattr(self.app, name)
+        result = cache.request_early_refresh()
+        cache.recovery_wakeup.set()
+        self.events[name] = {"reason": reason, "at": self.sync.timestamp()}
+        LOG.info("Event refresh %s: %s (%s)", name, reason, result["state"])
+
+    def poll(self) -> None:
+        before = self.events.copy()
+        now = time.time()
+        vehicle = self.app.charge.value
+        if (not vehicle or vehicle.stale or vehicle.sourceStale or not vehicle.sourceObservedAt
+                or not 0 <= now - datetime.fromisoformat(vehicle.sourceObservedAt).timestamp() < 3600):
+            vehicle = None
+        charging = self.sync.meter() if self.sync.evcc else (
+            vehicle.status == "C" if vehicle and vehicle.status in ("A", "B", "C") else None
+        )
+        self.observe_charging(charging, now)
+        self.check_report(vehicle, charging, now)
+        self.observe_trip(vehicle)
+        if self.events != before:
+            self.sync.save(events=self.events.copy())
+
+    def observe_charging(self, charging: bool | None, now: float) -> None:
+        events = self.events
+        if charging is True:
+            events.update(charging=True, stoppedSince=0)
+        elif charging is None:
+            events.pop("stoppedSince", None)
+        elif events.get("charging"):
+            # Ignore short interruptions (e.g. phase changes).
+            stopped = events.get("stoppedSince") or now
+            events["stoppedSince"] = stopped
+            if now - stopped >= 120:
+                if self.app.details.age() > now - stopped:
+                    self.queue("details", "charge_end")
+                events.update(charging=False, stoppedSince=0)
+
+    def check_report(
+        self, vehicle: VehicleData | None, charging: bool | None, now: float
+    ) -> None:
+        confirmed = self.sync.snapshot()["lastConfirmedAt"]
+        if not confirmed or confirmed == self.events.get("checkedSync"):
+            return
+        self.events["checkedSync"] = confirmed
+        details = self.app.details.value
+        if (not details or not 0 <= now - datetime.fromisoformat(confirmed).timestamp() < 1800
+                or self.app.details.age() < 1800 or self.events.get("stoppedSince")
+                or now - self.events.get("lastReportRetry", 0) < 6 * 3600):
+            return
+        # A charge-end read is imminent when the meter still reports power
+        # but the vehicle has already reached its target.
+        if (charging and vehicle and vehicle.targetSoc and vehicle.soc is not None
+                and vehicle.soc >= vehicle.targetSoc):
+            return
+        report = details.reportSourceAt or report_source_time(
+            details.reportSyncAge, details.observedAt
+        )
+        if report and now - datetime.fromisoformat(report).timestamp() >= 12 * 3600:
+            self.queue("details", "old_report")
+            self.events["lastReportRetry"] = now
+
+    def observe_trip(self, vehicle: VehicleData | None) -> None:
+        # Some vehicles have no driving data tile. Retain the last connected
+        # reading too, since an entire drive can occur between parked reads.
+        events = self.events
+        reason = ""
+        if vehicle and vehicle.soc is not None:
+            previous = events.get("baselineSoc", vehicle.soc)
+            connected = vehicle.status in ("B", "C")
+            parked = vehicle.status == "A" and vehicle.locked is True and not vehicle.climater
+            if previous - vehicle.soc >= 2 and (parked or connected):
+                reason = "parked_after_use"
+            events["baselineSoc"] = vehicle.soc if reason or connected else max(previous, vehicle.soc)
+
+        details = self.app.details.value
+        trip = self.app.latest_trip.value if self.app.latest_trip else None
+        for key, reading in (("odometer", details.odometerKm if details else None),
+                             ("tripOdometer", trip.odometerKmAtObservation if trip else None)):
+            if reading is not None:
+                if reading > events.get(key, reading):
+                    reason = "odometer_changed"
+                events[key] = reading
+        if reason and self.app.location.age() >= 900:
+            self.queue("location", reason)
+
+
 class VehicleSync:
     """One bounded vehicle wake-up with readback, shared by manual and automatic requests."""
 
@@ -6103,16 +6221,20 @@ class VehicleSync:
                             self.data["lastAttempt"] + self.interval - time.time())))
 
     def charging(self, value: VehicleData) -> bool:
-        if not self.evcc:
-            return value.status == "C"
+        return self.meter() is True if self.evcc else value.status == "C"
+
+    def meter(self) -> bool | None:
         # A configured external meter is authoritative. Fail closed on outages.
         try:
             with urlopen(self.evcc, timeout=3) as response:
                 state = json.load(response)
             point = state.get("result", state)["loadpoints"][self.loadpoint - 1]
-            return point.get("charging") is True and float(point["chargePower"]) > 0
+            power = float(point["chargePower"])
+            if point.get("charging") is False and power < 50:
+                return False
+            return True if point.get("charging") is True and power > 0 else None
         except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
-            return False
+            return None
 
     def due(self, value: VehicleData | None) -> bool:
         if not value or not value.sourceObservedAt:
@@ -6174,9 +6296,16 @@ class VehicleSync:
         while True:
             time.sleep(60)
             try:
-                self.request(automatic=True)
+                if self.app.rest_mode.paused:
+                    continue
+                self.app.refresh_events.poll()
             except Exception:
-                LOG.exception("Automatic sync check failed")
+                LOG.exception("Event refresh check failed")
+            if self.auto:
+                try:
+                    self.request(automatic=True)
+                except Exception:
+                    LOG.exception("Automatic sync check failed")
 
     @staticmethod
     def timestamp() -> str:
@@ -6421,11 +6550,15 @@ class AppState:
                 recovering = budget_name in ("details", "location") and (
                     self.background_backoff.recovery_pending(budget_name)
                 )
+                early = budget_name in ("details", "location") and getattr(
+                    getattr(self, budget_name, None), "early_refresh_requested", False
+                )
                 self.usage.acquire_background(
                     cost,
                     yield_to=yield_background,
                     reserve=self.charge_budget_reserve if reserve_charge_budget else None,
                     **({"after_login": True} if recovering else {}),
+                    **({"event_refresh": True} if early and not recovering else {}),
                     **({"budget_name": budget_name, "schedule": self.background_schedule}
                        if budget_name else {}),
                 )
@@ -6456,6 +6589,8 @@ class AppState:
 
     @staticmethod
     def annotate_details(value: DetailData, previous: DetailData | None) -> DetailData:
+        if not value.reportSourceAt:
+            value.reportSourceAt = report_source_time(value.reportSyncAge, value.observedAt)
         if value.sectionErrors:
             repeated = previous is not None and previous.sectionErrors == value.sectionErrors
             value.partialReadCount = 1 + (previous.partialReadCount if repeated else 0)
@@ -6669,9 +6804,9 @@ class AppState:
         self.charge.request_early_refresh()
 
         self.vehicle_sync = VehicleSync(self, cache_dir / "vehicle-sync.json")
-        if self.vehicle_sync.auto:
-            threading.Thread(target=self.vehicle_sync.monitor, daemon=True,
-                             name="sync-monitor").start()
+        self.refresh_events = RefreshEvents(self.vehicle_sync)
+        threading.Thread(target=self.vehicle_sync.monitor, daemon=True,
+                         name="sync-monitor").start()
         self.mqtt = MqttPublisher.from_environment(self.mqtt_state)
         if self.mqtt is not None:
             self.mqtt.start()
@@ -7584,6 +7719,15 @@ class AppState:
         value = self.reader.phone_health()
         if hasattr(self, "vehicle_sync"):
             value.vehicleSync = self.vehicle_sync.snapshot()
+            events = value.vehicleSync.get("events", {})
+            value.vehicleSync["events"] = {
+                name: events[name] for name in ("details", "location") if name in events
+            }
+            detail = self.details.value
+            if detail:
+                value.vehicleSync["reportSourceAt"] = detail.reportSourceAt or report_source_time(
+                    detail.reportSyncAge, detail.observedAt
+                )
         rest = getattr(self, "rest_mode", None)
         if rest is not None:
             value.restModePaused = rest.paused

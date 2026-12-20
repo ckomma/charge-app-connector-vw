@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.46
+
+- Queue a detail read when charging has ended and a location read when
+  mileage increases or recent battery and parking data suggest a trip ended.
+- Check for an old vehicle report after a confirmed vehicle sync. Follow-up
+  reads share the normal background budget and respect rest mode.
+- Expose the estimated vehicle report timestamp and the last refresh requests
+  in `/health`. See the operations guide for thresholds and limitations.
+
 ## 0.1.45
 
 - Detect sign-out, pause polling and block vehicle commands until the vehicle

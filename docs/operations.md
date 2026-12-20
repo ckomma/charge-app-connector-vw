@@ -27,6 +27,44 @@ Due details and location work have priority over routine charge refreshes.
 Routine charge work yields for at most one background minimum interval so it
 cannot be starved indefinitely.
 
+## Event-triggered background reads
+
+Once per minute, the connector checks cached data and the optional evcc
+meter. These checks do not open the phone app. They run even when automatic
+vehicle synchronization is off. Manual rest mode suspends them.
+
+- **Charge end.** After observing charging, wait for at least two minutes of
+  stopped readings before scheduling one detail read. With evcc configured,
+  the selected loadpoint must report charging off and less than 50 W. Missing
+  or contradictory meter data interrupts the countdown. Without evcc, use a
+  fresh transition from C to A or B. Skip a read already completed since the stop.
+- **Possible trip end.** An increase in the vehicle report or optional latest
+  trip odometer can trigger a location read. For vehicles without a driving
+  data tile, a drop of at least two battery percentage points followed by a
+  locked, unplugged reading without active climate, or a connected reading,
+  is also a hint. This inference requires non-stale app data less than an hour
+  old. Short trips may be missed and other energy use can produce a false
+  positive. Suppress requests if location was read in the last 15 minutes.
+- **Old report.** Check each confirmed manual or automatic sync once within
+  30 minutes. If the estimated report age is at least 12 hours and details
+  were last read at least 30 minutes ago, request one refresh at most every
+  six hours. Defer to the charge-end read when the stop timer is running or
+  the vehicle has reached its target while power is still flowing.
+
+These requests use the regular queues. Concurrent requests coalesce.
+Details cost three background units and location costs one. Under budget
+pressure early reads use charge pacing while retaining the charge reserve,
+minimum spacing, daily limit and cooldown. No additional sync is requested.
+
+`/health` exposes the last event requests under `vehicleSync.events`
+(`details` and `location`, each with `reason` and `at` when available).
+Check the respective `lastSuccessfulAt` fields for successful reads.
+`/charge.sourceObservedAt` and `/details.reportSourceAt` estimate source
+times using rounded app labels. The latter is also exposed as
+`vehicleSync.reportSourceAt` in health and applies only to the report.
+An unrecognized label leaves the timestamp empty. Parking duration does
+not measure GPS fix age.
+
 ## Manual Rest Mode
 
 Rest mode is off by default and never starts automatically. The optional
