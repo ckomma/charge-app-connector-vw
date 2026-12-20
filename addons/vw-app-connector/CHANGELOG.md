@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.47
+
+- Distinguish the warning lights timestamp from maintenance and detail
+  retrieval times. Keep existing report fields for compatibility.
+- Schedule details five minutes after a detected trip and retain the immediate
+  location request. Avoid a feedback loop when mileage came from fresh details.
+- Compare vehicle and warning light updates independently. Pause extra
+  sync-triggered report reads after two confirmed vehicle updates with
+  unchanged warning timestamps. Trip detection clears this pause.
+
 ## 0.1.46
 
 - Queue a detail read when charging has ended and a location read when

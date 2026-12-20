@@ -45,8 +45,12 @@ vehicle synchronization is off. Manual rest mode suspends them.
   is also a hint. This inference requires non-stale app data less than an hour
   old. Short trips may be missed and other energy use can produce a false
   positive. Suppress requests if location was read in the last 15 minutes.
-- **Old report.** Check each confirmed manual or automatic sync once within
-  30 minutes. If the estimated report age is at least 12 hours and details
+  Request details five minutes after the hint, even if location was read
+  recently. A detail read that already provided the new mileage does not
+  trigger itself again. A pending trip timer survives restart and expires
+  one hour after its due time.
+- **Old warning lights.** Check each confirmed manual or automatic sync once within
+  30 minutes. If the estimated warning lights age is at least 12 hours and details
   were last read at least 30 minutes ago, request one refresh at most every
   six hours. Defer to the charge-end read when the stop timer is running or
   the vehicle has reached its target while power is still flowing.
@@ -60,10 +64,28 @@ minimum spacing, daily limit and cooldown. No additional sync is requested.
 (`details` and `location`, each with `reason` and `at` when available).
 Check the respective `lastSuccessfulAt` fields for successful reads.
 `/charge.sourceObservedAt` and `/details.reportSourceAt` estimate source
-times using rounded app labels. The latter is also exposed as
-`vehicleSync.reportSourceAt` in health and applies only to the report.
-An unrecognized label leaves the timestamp empty. Parking duration does
-not measure GPS fix age.
+times using rounded app labels. The legacy report label can belong to
+maintenance or warnings. Use `/details.warningLightsSourceAt` or
+`vehicleSync.warningLights.sourceAt` in health for warning lights only.
+This estimate requires a recognized warning summary and minute precision.
+Missing, coarse and legacy observations stay unknown. Parking duration
+does not measure GPS fix age.
+
+### Warning light comparison
+
+After each vehicle sync readback, compare a subsequent successful detail
+observation within 30 minutes against the pre-request warning timestamp.
+The comparison never issues a second vehicle wake-up. In `vehicleSync`,
+`state` still describes vehicle data. Independently, `warningLights.state`
+can be pending, unknown, unchanged (within two minutes for an older source),
+advanced (newer but predating the request), or confirmed (newer and within
+one minute of the request or later). Newer timestamps do not prove causation.
+
+Two unchanged comparisons after confirmed vehicle updates pause only the
+extra old-warning reads. A new trip resets the counter and retry delay.
+A verified advance also resets the counter. Missing observations and failed
+reads never count as unchanged. Charge-end and routine reads continue.
+`warningLights.tripDetailsDue` holds the scheduled Unix time or zero.
 
 ## Manual Rest Mode
 

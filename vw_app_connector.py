@@ -468,6 +468,7 @@ class DetailData:
     reportItems: list[dict[str, str]] | None = None
     reportSyncAge: str = ""
     reportSourceAt: str = ""
+    warningLightsSourceAt: str = ""
     departureTimes: list[dict[str, object]] | None = None
     observedAt: str = ""
     error: str = ""
@@ -2404,6 +2405,19 @@ class VolkswagenReader:
         result.reportSourceAt = report_source_time(
             result.reportSyncAge, datetime.now().astimezone().isoformat(timespec="seconds")
         )
+        # Without a warnings card the same label belongs to maintenance.
+        # Keep the legacy report fields but never infer the warning time from
+        # an unclassified footer or an older persisted cache.
+        if report_sync and re.search(
+            r"(?:Keine Meldungen|(?:\d+\s+)?Meldung(?:en)?(?: vorhanden)?|"
+            r"No (?:issues found|messages|warnings)|(?:\d+\s+)?issues? found|"
+            r"Warnings? present)\s*$",
+            report_text[:report_sync.start()], re.IGNORECASE,
+        ):
+            # A whole-day or whole-hour label is too coarse for sync comparisons.
+            if re.search(r"\d+\s*(?:min|m\b)|just now|gerade eben|soeben",
+                         result.reportSyncAge, re.I):
+                result.warningLightsSourceAt = result.reportSourceAt
         cls.parse_battery_health(root, result)
         if result.capabilities is None:
             result.capabilities = {}
@@ -6068,6 +6082,8 @@ class ActionJobManager:
 
 def report_source_time(label: str, observed: str) -> str:
     """Approximate VW's report timestamp from a localized, rounded duration."""
+    if re.fullmatch(r"just now|gerade eben|soeben", label.strip(), re.I):
+        return observed
     match = re.fullmatch(
         r"(?:vor\s+)?(?:(\d+)\s*(?:days?|tage?n?|d)\s*)?"
         r"(?:(\d+)\s*(?:hours?|stunden?|std\.?|h)\s*)?"
@@ -6111,8 +6127,9 @@ class RefreshEvents:
             vehicle.status == "C" if vehicle and vehicle.status in ("A", "B", "C") else None
         )
         self.observe_charging(charging, now)
+        self.observe_trip(vehicle, now)
         self.check_report(vehicle, charging, now)
-        self.observe_trip(vehicle)
+        self.evaluate_warnings(now)
         if self.events != before:
             self.sync.save(events=self.events.copy())
 
@@ -6134,13 +6151,24 @@ class RefreshEvents:
     def check_report(
         self, vehicle: VehicleData | None, charging: bool | None, now: float
     ) -> None:
-        confirmed = self.sync.snapshot()["lastConfirmedAt"]
-        if not confirmed or confirmed == self.events.get("checkedSync"):
+        info = self.sync.snapshot()
+        readback = info.get("lastReadbackAt") or info["lastConfirmedAt"]
+        if not readback or readback == self.events.get("checkedSync"):
             return
-        self.events["checkedSync"] = confirmed
+        self.events.update(checkedSync=readback, warningState="unknown")
+        if not 0 <= now - datetime.fromisoformat(readback).timestamp() < 1800:
+            return
+        baseline = info.get("warningBaseline")
+        if baseline:
+            self.events.update(warningBaseline=baseline, warningState="pending",
+                               vehicleConfirmed=readback == info["lastConfirmedAt"],
+                               requestedAt=info.get("readbackRequestedAt"))
+        if readback != info["lastConfirmedAt"]:
+            return
+        if self.events.get("unchangedCount", 0) >= 2 or self.events.get("tripDue"):
+            return
         details = self.app.details.value
-        if (not details or not 0 <= now - datetime.fromisoformat(confirmed).timestamp() < 1800
-                or self.app.details.age() < 1800 or self.events.get("stoppedSince")
+        if (not details or self.app.details.age() < 1800 or self.events.get("stoppedSince")
                 or now - self.events.get("lastReportRetry", 0) < 6 * 3600):
             return
         # A charge-end read is imminent when the meter still reports power
@@ -6148,14 +6176,42 @@ class RefreshEvents:
         if (charging and vehicle and vehicle.targetSoc and vehicle.soc is not None
                 and vehicle.soc >= vehicle.targetSoc):
             return
-        report = details.reportSourceAt or report_source_time(
-            details.reportSyncAge, details.observedAt
-        )
+        report = details.warningLightsSourceAt
         if report and now - datetime.fromisoformat(report).timestamp() >= 12 * 3600:
             self.queue("details", "old_report")
             self.events["lastReportRetry"] = now
 
-    def observe_trip(self, vehicle: VehicleData | None) -> None:
+    def evaluate_warnings(self, now: float) -> None:
+        events = self.events
+        if events.get("warningState") != "pending":
+            return
+        confirmed = datetime.fromisoformat(events["checkedSync"]).timestamp()
+        detail = self.app.details.value
+        if now - confirmed >= 1800:
+            events["warningState"] = "unknown"
+            return
+        if (not detail or not detail.observedAt or detail.stale or detail.errorCategory
+                or datetime.fromisoformat(detail.observedAt).timestamp() < confirmed):
+            return
+        events["warningState"] = "unknown"
+        if not detail.warningLightsSourceAt or (detail.sectionErrors or {}).get("report"):
+            return
+        before = datetime.fromisoformat(events["warningBaseline"]).timestamp()
+        after = datetime.fromisoformat(detail.warningLightsSourceAt).timestamp()
+        # Minute labels round, and the previous read may be several hours old.
+        # Only credit a sync when the source also reaches the request time.
+        delta = after - before
+        if delta > 120:
+            requested = events["requestedAt"]
+            recent = requested and after >= datetime.fromisoformat(requested).timestamp() - 60
+            events.update(warningState="confirmed" if recent else "advanced", unchangedCount=0)
+        elif abs(delta) <= 120 and confirmed - before > 180:
+            events["warningState"] = "unchanged"
+            if events["vehicleConfirmed"]:
+                events["unchangedCount"] = min(2, events.get("unchangedCount", 0) + 1)
+        LOG.info("Warning lights readback: %s", events["warningState"])
+
+    def observe_trip(self, vehicle: VehicleData | None, now: float) -> None:
         # Some vehicles have no driving data tile. Retain the last connected
         # reading too, since an entire drive can occur between parked reads.
         events = self.events
@@ -6176,8 +6232,23 @@ class RefreshEvents:
                 if reading > events.get(key, reading):
                     reason = "odometer_changed"
                 events[key] = reading
-        if reason and self.app.location.age() >= 900:
-            self.queue("location", reason)
+        if reason:
+            events.update(unchangedCount=0, lastReportRetry=0)
+            if events.get("warningState") == "pending":
+                events["warningState"] = "unknown"
+            if self.app.location.age() >= 900:
+                self.queue("location", reason)
+            # If a detail read itself revealed the mileage change, that
+            # already supplies the report. Never trigger a feedback loop.
+            if reason == "odometer_changed" and self.app.details.age() < 300:
+                events.pop("tripDue", None)
+            else:
+                events["tripDue"] = now + 300
+        due = events.get("tripDue")
+        if due and now >= due:
+            if now - due < 3600 and self.app.details.age() >= now - due:
+                self.queue("details", "trip_end")
+            events.pop("tripDue", None)
 
 
 class VehicleSync:
@@ -6317,6 +6388,8 @@ class VehicleSync:
         failures = 0
         try:
             self.save(state="reading", mode="automatic" if automatic else "manual", reason="")
+            detail = app.details.value
+            warning_before = detail.warningLightsSourceAt if isinstance(detail, DetailData) else ""
             app._begin_action()
             try:
                 self.check()
@@ -6356,10 +6429,13 @@ class VehicleSync:
             with app.rest_mode.lock:
                 self.check()
                 after = app.charge.set_value(app.reader.read())
+            readback = self.timestamp()
+            comparison = dict(lastReadbackAt=readback, warningBaseline=warning_before,
+                              readbackRequestedAt=self.data["lastRequestedAt"])
             if self.confirmed(source, self.data["lastAttempt"], after):
-                self.save(state="confirmed", lastConfirmedAt=self.timestamp(), failures=0)
+                self.save(state="confirmed", lastConfirmedAt=readback, failures=0, **comparison)
             else:
-                self.save(state="unconfirmed", reason="NO_NEW_SOURCE")
+                self.save(state="unconfirmed", reason="NO_NEW_SOURCE", **comparison)
         except Exception as exc:
             if isinstance(exc, VolkswagenRateLimit):
                 app.usage.record_rate_limit(exc.reason)
@@ -7723,8 +7799,16 @@ class AppState:
             value.vehicleSync["events"] = {
                 name: events[name] for name in ("details", "location") if name in events
             }
+            checked = events.get("checkedSync") == value.vehicleSync.get("lastReadbackAt")
+            value.vehicleSync["warningLights"] = {
+                "state": events.get("warningState", "unknown") if checked else "unknown",
+                "unchangedCount": events.get("unchangedCount", 0),
+                "paused": events.get("unchangedCount", 0) >= 2,
+                "tripDetailsDue": events.get("tripDue", 0),
+            }
             detail = self.details.value
             if detail:
+                value.vehicleSync["warningLights"]["sourceAt"] = detail.warningLightsSourceAt
                 value.vehicleSync["reportSourceAt"] = detail.reportSourceAt or report_source_time(
                     detail.reportSyncAge, detail.observedAt
                 )
