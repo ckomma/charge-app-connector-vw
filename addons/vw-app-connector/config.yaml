@@ -37,6 +37,12 @@ options:
   background_transient_backoff_max_seconds: 7200
   source_stale_after_minutes: 60
   charging_source_stale_after_minutes: 15
+  vehicle_sync_auto: false
+  vehicle_sync_age_minutes: 10
+  vehicle_sync_min_seconds: 900
+  vehicle_sync_daily_limit: 6
+  vehicle_sync_evcc_url: ""
+  vehicle_sync_loadpoint: 1
   background_daily_limit: 180
   action_min_interval_seconds: 60
   action_daily_limit: 20
@@ -76,6 +82,12 @@ schema:
   background_transient_backoff_max_seconds: int(60,)
   source_stale_after_minutes: int(1,)
   charging_source_stale_after_minutes: int(1,)
+  vehicle_sync_auto: bool
+  vehicle_sync_age_minutes: int(1,)
+  vehicle_sync_min_seconds: int(300,)
+  vehicle_sync_daily_limit: int(0,)
+  vehicle_sync_evcc_url: str?
+  vehicle_sync_loadpoint: int(1,)
   background_daily_limit: int(1,)
   action_min_interval_seconds: int(0,)
   action_daily_limit: int(1,)

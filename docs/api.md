@@ -378,6 +378,35 @@ are rejected during pause with `REST_MODE_PAUSED`; resume first.
 These endpoints never start or stop vehicle charging. See the manual rest-mode
 section in [operations](operations.md) for Home Assistant and evcc behavior.
 
+### `POST /admin/vehicle/sync`
+
+The Home Assistant example button **Fahrzeugdaten jetzt synchronisieren**
+requests the vehicle settings action **Synchronise now**. This can wake the
+vehicle and use battery energy. Supply `X-API-Key`. HTTP 202 indicates a queued
+or coalesced request. HTTP 409 reports a blocked request and reason.
+A manual request is allowed off charge. Both modes respect the verified app
+version, login, rest mode, cooldown, action limit and sync limits. Each admitted
+attempt including its checks consumes one action and one sync allowance, even
+if the app is already fresh or the button is unavailable. An exhausted
+background budget also prevents new attempts.
+
+Automatic mode checks the cached timestamp every minute and rechecks the
+app before a tap. It needs a known source at least ten minutes old and active
+charging. With an evcc URL configured, the selected loadpoint must report
+charging and positive power. Missing or unreachable meter data blocks automatic
+requests. Without evcc the connector uses app status C. Assign a dedicated
+loadpoint to avoid wake-ups caused by another vehicle. A second automatic
+attempt for the same stale observation waits twice the minimum interval.
+Further automatic attempts stop until the source advances or a new day begins.
+
+Check `/health.vehicleSync` for `state`, `mode`, `reason`, `lastRequestedAt`,
+`lastConfirmedAt`, `used`, `limit`, `busy` and `retryInSeconds`. The request time
+is recorded just before the single tap. After 90 seconds the connector starts
+a new charge read. Confirmation requires a source timestamp advancing by more
+than one minute and dating from at most one minute before the request.
+An unconfirmed result does not prove a failure. Coincident automatic vehicle
+updates can also advance the timestamp.
+
 ### `POST /admin/login/check`
 
 After signing in on the connector phone, press **Anmeldung jetzt prüfen**

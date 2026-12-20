@@ -26,6 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable, Generic, TypeVar
 from urllib.parse import parse_qs, urlparse
+from urllib.request import urlopen
 
 from mqtt_publisher import MqttPublisher
 
@@ -559,6 +560,7 @@ class HealthData:
     backgroundBackoffFailureCount: int = 0
     usageBackgroundUsed: int = 0
     usageBackgroundLimit: int = 0
+    vehicleSync: dict[str, object] | None = None
     usageActionsUsed: int = 0
     usageActionsLimit: int = 0
     usageCooldownSeconds: int = 0
@@ -2508,6 +2510,45 @@ class VolkswagenReader:
     def read_software(self) -> SoftwareData:
         with self.screen_session():
             return self.with_retries(self._read_software, "SOFTWARE")
+
+    @staticmethod
+    def sync_button(root: ET.Element) -> tuple[int, int] | None:
+        labels = {"jetzt synchronisieren", "synchronise now", "synchronize now"}
+        nodes = [node for node in root.iter() if any(
+            node.get(key, "").strip().casefold() in labels for key in ("text", "content-desc")
+        )]
+        if not nodes:
+            return None
+        if len(nodes) != 1 or nodes[0].get("enabled") != "true" or nodes[0].get("clickable") != "true":
+            raise TransientEndpointState("SYNC_UNAVAILABLE", "Sync button disabled or ambiguous")
+        return VolkswagenReader.node_center(nodes[0])
+
+    def press_vehicle_sync(self, before_tap: Callable[[], None]) -> None:
+        # The caller owns the screen session. Never replay a possibly sent tap.
+        self.launch()
+        root = self.open_charging_settings(require_charging_values=False)
+        for attempt in range(6):
+            self.raise_for_rate_limit_state(root)
+            self.raise_for_lockout_state(root)
+            point = self.sync_button(root)
+            if point:
+                if not self.app_in_foreground():
+                    raise TransientEndpointState("SYNC_UNAVAILABLE", "App is not in foreground")
+                before_tap()
+                self.shell("input", "tap", str(point[0]), str(point[1]))
+                time.sleep(self.detail_wait)
+                result = self.dump_ui("vw-sync-result.xml")
+                self.raise_for_rate_limit_state(result)
+                self.raise_for_lockout_state(result)
+                return
+            if attempt == 5:
+                break
+            width, height = self.viewport_size(root)
+            self.shell("input", "swipe", str(width // 2), str(round(height * .74)),
+                       str(width // 2), str(round(height * .34)), "450")
+            time.sleep(.8)
+            root = self.dump_ui_with_overlay_recovery("vw-sync-settings.xml")
+        raise TransientEndpointState("SYNC_NOT_FOUND", "Vehicle sync button not exposed")
 
     def _read_software(self) -> SoftwareData:
         self.launch()
@@ -5777,11 +5818,17 @@ class BackgroundCache(Generic[T]):
                     clear_early_refresh = False
                 self.next_attempt_monotonic = time.monotonic() + retry_interval
                 value = self.value or self.empty_factory()
-                setattr(value, "error", str(exc))
-                setattr(value, "errorCategory", category)
-                setattr(value, "stale", self.value is not None)
-                setattr(value, "lastSuccessfulAt", self.last_success_at)
-                setattr(value, "refreshDurationSeconds", round(time.monotonic() - started, 2))
+                # Pacing an early request (including startup) does not invalidate
+                # a complete, still-current charge read. Keep the retry visible.
+                current = (category == "BACKGROUND_BUDGET_PACED" and self.name == "charge"
+                           and isinstance(value, VehicleData) and not value.stale
+                           and not value.errorCategory and self.age() < self.interval(value))
+                if not current:
+                    setattr(value, "error", str(exc))
+                    setattr(value, "errorCategory", category)
+                    setattr(value, "stale", self.value is not None)
+                    setattr(value, "lastSuccessfulAt", self.last_success_at)
+                    setattr(value, "refreshDurationSeconds", round(time.monotonic() - started, 2))
                 self.value = value
             if self.on_update is not None:
                 self.on_update(self.name, value)
@@ -5834,6 +5881,9 @@ class BackgroundCache(Generic[T]):
             deferred = self.shared_backoff_value()
             if deferred is not None:
                 return deferred
+            if self.name == "charge" and self.last_error_category == "BACKGROUND_BUDGET_PACED":
+                return replace(value, stale=True, errorCategory=self.last_error_category,
+                               error=self.last_error)
         return value
 
     def set_value(self, value: T) -> T:
@@ -6001,6 +6051,201 @@ class ActionJobManager:
                 )
             finally:
                 self.pending.task_done()
+
+
+class VehicleSync:
+    """One bounded vehicle wake-up with readback, shared by manual and automatic requests."""
+
+    def __init__(self, app: AppState, path: Path) -> None:
+        self.app = app
+        self.path = path
+        self.lock = threading.RLock()
+        self.busy = False
+        self.auto = os.getenv("VEHICLE_SYNC_AUTO", "false").lower() in ("1", "true", "yes")
+        self.interval = max(300, int(os.getenv("VEHICLE_SYNC_MIN_SECONDS", "900")))
+        self.limit = max(0, int(os.getenv("VEHICLE_SYNC_DAILY_LIMIT", "6")))
+        self.threshold = max(1, int(os.getenv("VEHICLE_SYNC_AGE_MINUTES", "10")))
+        self.evcc = os.getenv("VEHICLE_SYNC_EVCC_URL", "").strip()
+        self.loadpoint = max(1, int(os.getenv("VEHICLE_SYNC_LOADPOINT", "1")))
+        self.data = {"state": "idle", "lastRequestedAt": "", "lastConfirmedAt": "",
+                     "used": 0, "day": "", "lastAttempt": 0.0, "failures": 0,
+                     "baseline": 0.0, "reason": "", "mode": ""}
+        try:
+            self.data.update(json.loads(path.read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            pass
+        if self.data["state"] in ("reading", "verifying", "sending"):
+            self.data.update(state="unconfirmed", reason="RESTARTED")
+
+    def save(self, **fields: object) -> None:
+        with self.lock:
+            self.data.update(fields)
+            self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            temporary = self.path.with_suffix(".tmp")
+            temporary.write_text(json.dumps(self.data), encoding="utf-8")
+            temporary.chmod(0o600)
+            temporary.replace(self.path)
+
+    def snapshot(self) -> dict[str, object]:
+        with self.lock:
+            used = self.data["used"] if self.data["day"] == UsageLimiter.today() else 0
+            return dict(self.data, used=used, limit=self.limit, automatic=self.auto,
+                        busy=self.busy, retryInSeconds=max(0, math.ceil(
+                            self.data["lastAttempt"] + self.interval - time.time())))
+
+    def charging(self, value: VehicleData) -> bool:
+        if not self.evcc:
+            return value.status == "C"
+        # A configured external meter is authoritative. Fail closed on outages.
+        try:
+            with urlopen(self.evcc, timeout=3) as response:
+                state = json.load(response)
+            point = state.get("result", state)["loadpoints"][self.loadpoint - 1]
+            return point.get("charging") is True and float(point["chargePower"]) > 0
+        except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
+            return False
+
+    def due(self, value: VehicleData | None) -> bool:
+        if not value or not value.sourceObservedAt:
+            return False
+        try:
+            source = datetime.fromisoformat(value.sourceObservedAt).timestamp()
+        except ValueError:
+            return False
+        now = time.time()
+        if now - source < self.threshold * 60:
+            return False
+        info = self.snapshot()
+        if info["day"] == UsageLimiter.today() and source <= info["baseline"] + 90:
+            if info["failures"] >= 2 or (
+                info["failures"] and now < info["lastAttempt"] + self.interval * 2
+            ):
+                return False
+        return self.charging(value)
+
+    def check(self) -> None:
+        app = self.app
+        app.ensure_action_allowed("vehicle/sync")
+        reason = app.background_backoff.blocking_reason()
+        if reason and reason != "SOURCE_DATA_STALE":
+            raise TransientEndpointState(reason, "App temporarily unavailable")
+        usage = app.usage.snapshot()
+        if usage["cooldownSeconds"]:
+            raise TransientEndpointState("RATE_LIMIT", "Cooldown active")
+        if usage["backgroundUsed"] >= usage["backgroundLimit"]:
+            raise TransientEndpointState("BACKGROUND_LIMIT", "Background limit reached")
+
+    def request(self, automatic: bool = False) -> dict[str, object]:
+        with self.lock:
+            if self.busy:
+                return {"status": "coalesced"}
+            info = self.snapshot()
+            if info["used"] >= self.limit:
+                return {"status": "blocked", "reason": "SYNC_LIMIT"}
+            if info["retryInSeconds"]:
+                return {"status": "blocked", "reason": "SYNC_INTERVAL"}
+            self.busy = True
+        started = False
+        try:
+            if automatic and (not self.auto or not self.due(self.app.charge.value)):
+                return {"status": "not_due"}
+            self.check()
+            usage = self.app.usage.snapshot()
+            if usage["actionsUsed"] >= usage["actionsLimit"]:
+                return {"status": "blocked", "reason": "ACTION_LIMIT"}
+            threading.Thread(target=self.run, args=(automatic,), daemon=True,
+                             name="vehicle-sync").start()
+            started = True
+            return {"status": "queued"}
+        except (ActionQuarantined, TransientEndpointState) as exc:
+            return {"status": "blocked", "reason": exc.reason}
+        finally:
+            if not started:
+                with self.lock:
+                    self.busy = False
+
+    def monitor(self) -> None:
+        while True:
+            time.sleep(60)
+            try:
+                self.request(automatic=True)
+            except Exception:
+                LOG.exception("Automatic sync check failed")
+
+    @staticmethod
+    def timestamp() -> str:
+        return datetime.now().astimezone().isoformat(timespec="seconds")
+
+    def run(self, automatic: bool) -> None:
+        app = self.app
+        baseline = None
+        failures = 0
+        try:
+            self.save(state="reading", mode="automatic" if automatic else "manual", reason="")
+            app._begin_action()
+            try:
+                self.check()
+                app.usage.acquire_action()
+                info = self.snapshot()
+                cached = app.charge.value
+                baseline = (datetime.fromisoformat(cached.sourceObservedAt).timestamp()
+                            if cached and cached.sourceObservedAt else 0.0)
+                failures = (info["failures"] if info["day"] == UsageLimiter.today()
+                            and baseline <= info["baseline"] + 90 else 0)
+                self.save(used=info["used"] + 1, day=UsageLimiter.today(), failures=failures)
+                with app.rest_mode.lock, app.reader.screen_session():
+                    self.check()
+                    before = app.charge.set_value(app.reader._read())
+                    LOG.info("Vehicle sync baseline age: %s minutes", before.syncAgeMinutes)
+                    if automatic and not self.due(before):
+                        self.save(state="skipped", reason="NOT_DUE", failures=0,
+                                  lastAttempt=time.time())
+                        return
+                    source = (datetime.fromisoformat(before.sourceObservedAt).timestamp()
+                              if before.sourceObservedAt else 0.0)
+                    self.save(baseline=source, failures=failures + 1, lastAttempt=time.time())
+
+                    def before_tap() -> None:
+                        self.check()
+                        if automatic and not self.charging(before):
+                            raise TransientEndpointState("CHARGING_STOPPED", "Charging stopped")
+                        self.save(state="sending", lastAttempt=time.time(),
+                                  lastRequestedAt=self.timestamp())
+
+                    app.reader.press_vehicle_sync(before_tap)
+                    self.save(state="verifying")
+            finally:
+                app._end_action()
+            # Release the phone and action priority while VW processes the request.
+            time.sleep(90)
+            with app.rest_mode.lock:
+                self.check()
+                after = app.charge.set_value(app.reader.read())
+            if self.confirmed(source, self.data["lastAttempt"], after):
+                self.save(state="confirmed", lastConfirmedAt=self.timestamp(), failures=0)
+            else:
+                self.save(state="unconfirmed", reason="NO_NEW_SOURCE")
+        except Exception as exc:
+            if isinstance(exc, VolkswagenRateLimit):
+                app.usage.record_rate_limit(exc.reason)
+            elif isinstance(exc, TransientBackgroundState):
+                app.background_backoff.record_failure_unless_active(exc.reason)
+            reason = getattr(exc, "reason", VolkswagenReader.error_category(exc))
+            if self.data["state"] == "reading" and baseline is not None:
+                self.save(baseline=baseline, failures=failures + 1)
+            self.save(state="failed", reason=reason, lastAttempt=time.time())
+            LOG.warning("Vehicle sync failed: %s", reason)
+        finally:
+            with self.lock:
+                self.busy = False
+
+    @staticmethod
+    def confirmed(source: float, requested: float, after: VehicleData) -> bool:
+        if not source or not after.sourceObservedAt:
+            return False
+        observed = datetime.fromisoformat(after.sourceObservedAt).timestamp()
+        # The app rounds source ages to minutes. A rounding change isn't proof.
+        return observed > source + 60 and observed >= requested - 60
 
 
 class AppState:
@@ -6417,6 +6662,10 @@ class AppState:
         self.queue_login_recovery()
         self.charge.request_early_refresh()
 
+        self.vehicle_sync = VehicleSync(self, cache_dir / "vehicle-sync.json")
+        if self.vehicle_sync.auto:
+            threading.Thread(target=self.vehicle_sync.monitor, daemon=True,
+                             name="sync-monitor").start()
         self.mqtt = MqttPublisher.from_environment(self.mqtt_state)
         if self.mqtt is not None:
             self.mqtt.start()
@@ -6727,6 +6976,7 @@ class AppState:
                 "cooldownProbe": "/admin/cooldown/probe",
                 "chargeRefresh": "/admin/refresh/charge",
                 "loginCheck": "/admin/login/check",
+                "vehicleSync": "/admin/vehicle/sync",
                 "tripRefresh": "/admin/refresh/trips",
             },
             "features": {
@@ -7326,6 +7576,8 @@ class AppState:
 
     def health(self) -> HealthData:
         value = self.reader.phone_health()
+        if hasattr(self, "vehicle_sync"):
+            value.vehicleSync = self.vehicle_sync.snapshot()
         rest = getattr(self, "rest_mode", None)
         if rest is not None:
             value.restModePaused = rest.paused
@@ -7412,7 +7664,12 @@ class AppState:
         if self.charge.value is None or value.adbState != "device":
             value.status = "error"
         else:
-            if self.charge.last_error and (
+            paced_current = (
+                getattr(self.charge, "last_error_category", "") == "BACKGROUND_BUDGET_PACED"
+                and isinstance(charge_value, VehicleData) and not charge_value.stale
+                and self.charge.age() < self.charge.interval(charge_value)
+            )
+            if self.charge.last_error and not paced_current and (
                 value.loginRequired or getattr(self.charge, "last_error_category", "") != "LOGIN_REQUIRED"
             ):
                 add_status_reason(
@@ -7570,6 +7827,13 @@ class RequestHandler(BaseHTTPRequestHandler):
             except Exception:
                 LOG.exception("Manual rest-mode transition failed")
                 self.send_json({"errorCategory": "REST_MODE_FAILED"}, 503)
+            return
+        if parsed.path == "/admin/vehicle/sync":
+            if not self.authenticated():
+                self.send_error(401)
+                return
+            result = self.state.vehicle_sync.request()
+            self.send_json(result, 409 if result["status"] == "blocked" else 202)
             return
         if parsed.path == "/admin/login/check":
             if not self.authenticated():

@@ -241,6 +241,8 @@ class BackgroundBudgetTests(unittest.TestCase):
                     self.assertEqual(cache.refresh().errorCategory, "BACKGROUND_BUDGET_RESERVED")
             self.assertEqual(state.usage.snapshot()["backgroundUsed"], 175)
 
+    # Fix the remaining demand independently of the local test time.
+    @patch("vw_app_connector.UsageLimiter.seconds_until_midnight", new=lambda *args: 43200)
     def test_pacing_survives_restart_and_does_not_consume_budget_when_deferred(self):
         with TemporaryDirectory() as directory:
             limiter = self.limiter(directory, limit=180)

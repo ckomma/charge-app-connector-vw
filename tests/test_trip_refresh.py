@@ -115,6 +115,8 @@ class TripRefreshTests(unittest.TestCase):
                 self.assertFalse(pair.refreshing)
                 self.assertFalse(pair.refreshRequested)
 
+    # Fix the remaining demand independently of the local test time.
+    @patch("vw_app_connector.UsageLimiter.seconds_until_midnight", new=lambda *args: 43200)
     def test_request_keeps_existing_retry_and_active_protections(self):
         for reason in ("retry", "cooldown", "backoff", "budget", "pacing"):
             with self.subTest(reason=reason), TemporaryDirectory() as directory:

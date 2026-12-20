@@ -584,6 +584,18 @@ class ParserTests(unittest.TestCase):
             self.assertEqual(response.status, 202)
             response.read()
             state.request_login_check.assert_called_once_with()
+
+            connection.request("POST", "/admin/vehicle/sync")
+            response = connection.getresponse()
+            self.assertEqual(response.status, 401)
+            response.read()
+            state.vehicle_sync.request.assert_not_called()
+            for status, code in (("queued", 202), ("blocked", 409)):
+                state.vehicle_sync.request.return_value = {"status": status}
+                connection.request("POST", "/admin/vehicle/sync", headers={"X-API-Key": "test-key"})
+                response = connection.getresponse()
+                self.assertEqual(response.status, code)
+                response.read()
         finally:
             server.shutdown()
             server.server_close()

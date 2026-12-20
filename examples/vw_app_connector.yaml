@@ -120,6 +120,7 @@ rest:
           - locationAgeSeconds
           - usageBackgroundUsed
           - usageBackgroundLimit
+          - vehicleSync
           - usageActionsUsed
           - usageActionsLimit
           - usageCooldownSeconds
@@ -167,6 +168,12 @@ rest_command:
     headers:
       X-API-Key: !secret vw_app_connector_api_key
 
+  volkswagen_app_vehicle_sync:
+    url: "http://CONNECTOR_HOST:9920/admin/vehicle/sync"
+    method: post
+    timeout: 10
+    headers:
+      X-API-Key: !secret vw_app_connector_api_key
   volkswagen_app_login_check:
     url: "http://CONNECTOR_HOST:9920/admin/login/check"
     method: post
@@ -245,6 +252,27 @@ rest_command:
 
 template:
   - button:
+      - name: "Fahrzeugdaten jetzt synchronisieren"
+        unique_id: volkswagen_app_vehicle_sync
+        default_entity_id: button.volkswagen_app_vehicle_sync
+        icon: mdi:sync
+        availability: >
+          {% set sync = state_attr('sensor.volkswagen_app_connector', 'vehicleSync') %}
+          {{ sync is mapping and not sync.busy and sync.used < sync.limit
+             and sync.retryInSeconds == 0
+             and state_attr('sensor.volkswagen_app_connector', 'actionAvailable') is true
+             and state_attr('sensor.volkswagen_app_connector', 'usageCooldownSeconds') == 0
+             and state_attr('sensor.volkswagen_app_connector', 'usageActionsUsed') | int(0)
+               < state_attr('sensor.volkswagen_app_connector', 'usageActionsLimit') | int(0)
+             and state_attr('sensor.volkswagen_app_connector', 'usageBackgroundUsed') | int(0)
+               < state_attr('sensor.volkswagen_app_connector', 'usageBackgroundLimit') | int(0) }}
+        press:
+          - action: rest_command.volkswagen_app_vehicle_sync
+          - delay: "00:00:01"
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.volkswagen_app_connector
+
       - name: "Anmeldung jetzt prüfen"
         unique_id: volkswagen_app_login_check
         default_entity_id: button.volkswagen_app_login_check
