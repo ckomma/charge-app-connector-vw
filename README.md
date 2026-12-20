@@ -77,9 +77,9 @@ untrusted network.
 | `GET /diagnostics` | Safe diagnostic-file metadata |
 
 Authenticated `POST /action/*` endpoints control charging, climate and locks.
-Administrative endpoints provide a coalesced charge refresh and a guarded
-cooldown probe. Reads remain cache-only and do not perform one Volkswagen app
-operation per HTTP request.
+Authenticated administrative endpoints can check sign-in, request a charge
+refresh, trigger vehicle synchronization or probe a cooldown. GET requests
+read cached data without triggering a vehicle wake-up per request.
 
 See [API reference](docs/api.md) for payload behavior, actions, asynchronous
 jobs and administrative endpoints.
@@ -93,7 +93,12 @@ on the vehicle/account and app feature rollout. Missing values remain unknown.
 
 Defaults are deliberately conservative: charge refreshes every 5 minutes while
 charging and 15 minutes while parked, details every 12 hours and location every
-4 hours. Background and action budgets are persisted across restarts.
+4 hours. Background, action and synchronization budgets persist across restarts.
+
+Automatic vehicle synchronization is off by default. When enabled, it checks
+for active charging and a data age of at least 10 minutes. Manual and automatic
+requests can wake the vehicle. They share a separate allowance of 48 attempts
+per local day and a minimum interval of 15 minutes by default.
 
 - [Configuration and deployment](docs/configuration.md)
 - [Operations, health and diagnostics](docs/operations.md)
@@ -111,7 +116,7 @@ Settings -> Add-ons -> Add-on Store -> Repositories
 
 The app uses the same connector code, stores persistent state below
 Supervisor-managed `/data`, defaults to manual boot and currently reports
-version `0.1.44`. See the [installation guide](deploy/home-assistant/README.md).
+version `0.1.45`. See the [installation guide](deploy/home-assistant/README.md).
 
 ## Integrations
 

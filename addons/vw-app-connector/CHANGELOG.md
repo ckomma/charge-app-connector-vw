@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.1.45
+
+- Detect sign-out, pause polling and block vehicle commands until the vehicle
+  overview confirms sign-in. The Home Assistant example includes a login check
+  button. After sign-in the connector schedules fresh location and detail reads.
+- Find the vehicle health report under Service as well as on the overview.
+  Recognize the Map and Karte tabs. Keep available detail sections when one
+  fails and back off repeated navigation errors.
+- Warn about data at least 15 minutes old during charging. A deferred early
+  refresh no longer invalidates a current charge reading.
+- Add a manual synchronization button to the Home Assistant example and
+  report request and confirmation times in `/health.vehicleSync`.
+- Set `vehicle_sync_auto` to enable automatic synchronization while charging.
+  The default is off because synchronization can wake the vehicle. The default
+  data age threshold is 10 minutes. An optional evcc loadpoint can confirm
+  charging independently of the app.
+- Manual and automatic synchronization share 48 attempts per local day by
+  default, independently of the regular action count. The default minimum
+  interval is 15 minutes. Existing explicit limits remain in effect. Set
+  `vehicle_sync_daily_limit` to 48 if you previously configured a lower value
+  and want the new allowance.
+
 ## 0.1.44
 
 - Recognize the climate dialog's Start and Stop controls when Volkswagen
