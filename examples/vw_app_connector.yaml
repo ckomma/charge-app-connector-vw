@@ -166,6 +166,13 @@ rest_command:
     timeout: 10
     headers:
       X-API-Key: !secret vw_app_connector_api_key
+
+  volkswagen_app_login_check:
+    url: "http://CONNECTOR_HOST:9920/admin/login/check"
+    method: post
+    timeout: 10
+    headers:
+      X-API-Key: !secret vw_app_connector_api_key
   volkswagen_app_trip_refresh:
     url: "http://CONNECTOR_HOST:9920/admin/refresh/trips"
     method: post
@@ -237,6 +244,21 @@ rest_command:
 #       - action: rest_command.volkswagen_app_charge_refresh
 
 template:
+  - button:
+      - name: "Anmeldung jetzt prüfen"
+        unique_id: volkswagen_app_login_check
+        default_entity_id: button.volkswagen_app_login_check
+        icon: mdi:account-check-outline
+        availability: >
+          {{ has_value('sensor.volkswagen_app_connector')
+             and state_attr('sensor.volkswagen_app_connector', 'restModePaused') is not true }}
+        press:
+          - action: rest_command.volkswagen_app_login_check
+          - delay: "00:00:01"
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.volkswagen_app_connector
+
   - switch:
       - name: "Volkswagen App Ruhemodus"
         unique_id: volkswagen_app_rest_mode

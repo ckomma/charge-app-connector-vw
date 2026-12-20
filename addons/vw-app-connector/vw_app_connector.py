@@ -5135,6 +5135,7 @@ class BackgroundTransientBackoff:
         self.base_seconds = max(1.0, base_seconds)
         self.max_seconds = max(self.base_seconds, max_seconds)
         self.jitter_ratio = max(0.0, min(jitter_ratio, 0.5))
+        self._probe = threading.local()
         self.lock = threading.Lock()
         self.state: dict[str, object] = {
             "failureCount": 0,
@@ -5183,8 +5184,22 @@ class BackgroundTransientBackoff:
         temporary.chmod(0o600)
         temporary.replace(self.path)
 
-    def retry_in_seconds(self) -> float:
+    @contextmanager
+    def login_probe(self):
+        # Only the charge worker gets this exemption. Keep the persisted
+        # pause, health and write quarantine visible to every other caller.
+        self._probe.active = True
+        try:
+            yield
+        finally:
+            self._probe.active = False
+
+    def retry_in_seconds(self, *, login_probe: bool = False) -> float:
         with self.lock:
+            if self.state["reason"] == "LOGIN_REQUIRED" and (
+                login_probe or getattr(self._probe, "active", False)
+            ):
+                return 0.0
             return max(0.0, float(self.state["nextAttemptAt"]) - time.time())
 
     @property
@@ -5270,6 +5285,13 @@ class BackgroundTransientBackoff:
             self._save()
             return True
 
+    def blocking_reason(self) -> str:
+        with self.lock:
+            reason = str(self.state["reason"])
+            if reason == "LOGIN_REQUIRED" and getattr(self._probe, "active", False):
+                return ""
+            return reason if float(self.state["nextAttemptAt"]) > time.time() else ""
+
     def snapshot(self) -> dict[str, object]:
         with self.lock:
             next_attempt = float(self.state["nextAttemptAt"])
@@ -5353,6 +5375,7 @@ class BackgroundCache(Generic[T]):
         self.refreshing = False
         self.refresh_started_at = ""
         self.early_refresh_requested = False
+        self.login_probe_requested = False
         self.next_attempt_monotonic = 0.0
         self.wakeup = threading.Event()
         self.initial_delay = initial_delay
@@ -5422,11 +5445,13 @@ class BackgroundCache(Generic[T]):
             now = time.monotonic()
             with self.lock:
                 retry_wait = max(0.0, self.next_attempt_monotonic - now)
+                probe = self.login_probe_requested
             if self.shared_backoff is not None:
-                retry_wait = max(retry_wait, self.shared_backoff.retry_in_seconds())
+                retry_wait = max(retry_wait, self.shared_backoff.retry_in_seconds(login_probe=probe))
             due = self.refresh_due()
             if due and retry_wait <= 0:
-                self.refresh()
+                with self.shared_backoff.login_probe() if probe and self.shared_backoff else nullcontext():
+                    self.refresh()
             if retry_wait > 0:
                 delay = max(5.0, retry_wait)
             elif self.early_refresh_requested:
@@ -5456,8 +5481,12 @@ class BackgroundCache(Generic[T]):
     def trigger(self) -> None:
         self.wakeup.set()
 
-    def request_early_refresh(self) -> dict[str, object]:
+    def request_early_refresh(self, *, login_probe: bool = False) -> dict[str, object]:
         with self.lock:
+            if login_probe and not self.refreshing:
+                self.login_probe_requested = True
+                if self.last_error_category == "LOGIN_REQUIRED":
+                    self.next_attempt_monotonic = 0.0
             if self.early_refresh_requested or self.refreshing:
                 request_state = "coalesced"
             else:
@@ -5476,10 +5505,11 @@ class BackgroundCache(Generic[T]):
         with self.lock:
             active = self.refreshing
             requested = self.early_refresh_requested
+            probe = self.login_probe_requested
             started_at = self.refresh_started_at
             retry = max(0.0, self.next_attempt_monotonic - time.monotonic())
         if self.shared_backoff is not None:
-            retry = max(retry, self.shared_backoff.retry_in_seconds())
+            retry = max(retry, self.shared_backoff.retry_in_seconds(login_probe=probe))
         return {
             "refreshing": active,
             "refreshRequested": requested,
@@ -5497,17 +5527,17 @@ class BackgroundCache(Generic[T]):
     def shared_backoff_value(self) -> T | None:
         if self.shared_backoff is None:
             return None
-        backoff = self.shared_backoff.snapshot()
-        if not int(backoff["seconds"]):
+        reason = self.shared_backoff.blocking_reason()
+        if not reason:
             return None
         with self.lock:
             value = self.value or self.empty_factory()
             message = (
                 "Background refresh deferred after transient Volkswagen state "
-                f'{backoff["reason"]}'
+                f"{reason}"
             )
             setattr(value, "error", message)
-            setattr(value, "errorCategory", str(backoff["reason"]))
+            setattr(value, "errorCategory", reason)
             setattr(value, "stale", self.value is not None)
             setattr(value, "lastSuccessfulAt", self.last_success_at)
             self.value = value
@@ -5623,6 +5653,7 @@ class BackgroundCache(Generic[T]):
         finally:
             with self.lock:
                 self.refreshing = False
+                self.login_probe_requested = False
                 self.refresh_started_at = ""
                 if clear_early_refresh:
                     self.early_refresh_requested = False
@@ -5981,10 +6012,10 @@ class AppState:
                 while self.reader.action_pending.is_set():
                     time.sleep(0.25)
                 with self.background_preflight_lock:
-                    backoff = self.background_backoff.snapshot()
-                    if int(backoff["seconds"]):
+                    reason = self.background_backoff.blocking_reason()
+                    if reason:
                         raise TransientBackgroundState(
-                            str(backoff["reason"]),
+                            reason,
                             "Background refresh deferred by shared backoff",
                         )
                     try:
@@ -6518,6 +6549,7 @@ class AppState:
             "administrativeEndpoints": {
                 "cooldownProbe": "/admin/cooldown/probe",
                 "chargeRefresh": "/admin/refresh/charge",
+                "loginCheck": "/admin/login/check",
                 "tripRefresh": "/admin/refresh/trips",
             },
             "features": {
@@ -7064,6 +7096,16 @@ class AppState:
             "charge": asdict(value),
         }
 
+    def request_login_check(self) -> dict[str, object]:
+        if self.rest_mode.paused:
+            return {"status": "paused", "reason": "REST_MODE_PAUSED"}
+        if not self.background_backoff.login_required:
+            return self.request_charge_refresh()
+        result = self.charge.request_early_refresh(login_probe=True)
+        result.update(budgetCost=1, minimumIntervalPreserved=True,
+                      cooldownPreserved=True, loginCheck=True)
+        return result
+
     def request_charge_refresh(self) -> dict[str, object]:
         if getattr(self, "rest_mode", None) is not None and self.rest_mode.paused:
             return {"status": "paused", "reason": "REST_MODE_PAUSED"}
@@ -7345,6 +7387,13 @@ class RequestHandler(BaseHTTPRequestHandler):
             except Exception:
                 LOG.exception("Manual rest-mode transition failed")
                 self.send_json({"errorCategory": "REST_MODE_FAILED"}, 503)
+            return
+        if parsed.path == "/admin/login/check":
+            if not self.authenticated():
+                self.send_error(401)
+                return
+            LOG.info("Login check requested")
+            self.send_json(self.state.request_login_check(), 202)
             return
         if parsed.path == "/admin/refresh/charge":
             if not self.authenticated():

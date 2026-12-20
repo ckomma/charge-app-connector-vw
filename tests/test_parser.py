@@ -572,6 +572,18 @@ class ParserTests(unittest.TestCase):
             self.assertEqual(payload["state"], "queued")
             self.assertEqual(payload["budgetCost"], 1)
             state.request_charge_refresh.assert_called_once_with()
+
+            state.request_login_check.return_value = {"status": "accepted"}
+            connection.request("POST", "/admin/login/check")
+            response = connection.getresponse()
+            self.assertEqual(response.status, 401)
+            response.read()
+            state.request_login_check.assert_not_called()
+            connection.request("POST", "/admin/login/check", headers={"X-API-Key": "test-key"})
+            response = connection.getresponse()
+            self.assertEqual(response.status, 202)
+            response.read()
+            state.request_login_check.assert_called_once_with()
         finally:
             server.shutdown()
             server.server_close()

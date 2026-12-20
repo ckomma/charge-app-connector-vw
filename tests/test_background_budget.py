@@ -148,7 +148,7 @@ class BackgroundBudgetTests(unittest.TestCase):
             state.priority_waiters = 0
             state.background_preflight_lock = threading.Lock()
             state.background_backoff = Mock()
-            state.background_backoff.snapshot.return_value = {"seconds": 0}
+            state.background_backoff.blocking_reason.return_value = ""
             state.usage = self.limiter(directory)
             state.usage.acquire_background(5)
             state.charge_budget_reserve = Mock(return_value=5)

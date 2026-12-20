@@ -1,6 +1,8 @@
 import tempfile
+import time
 import unittest
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -110,3 +112,81 @@ class LoginTests(unittest.TestCase):
         state.ensure_action_allowed("charging/start")
         self.assertTrue(state.health().actionAvailable)
         self.assertNotIn("LOGIN_REQUIRED", state.health().statusReasons)
+
+    def login_state(self, loader):
+        state = AppState.__new__(AppState)
+        state.rest_mode = SimpleNamespace(paused=False)
+        state.background_backoff = self.guard
+        state.charge = BackgroundCache("charge", loader, lambda _: 900, VehicleData,
+                                       shared_backoff=self.guard, auto_refresh=False)
+        return state
+
+    def run_worker_once(self, cache):
+        cache.wakeup.wait = Mock(side_effect=StopIteration)
+        with self.assertRaises(StopIteration):
+            cache._worker()
+
+    def test_explicit_check_bypasses_only_login_for_one_worker(self):
+        observations = []
+
+        def load():
+            observations.append((self.guard.blocking_reason(), self.guard.retry_in_seconds(),
+                                 self.guard.login_required))
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                observations.append(pool.submit(self.guard.blocking_reason).result())
+            raise TransientVolkswagenState("LOGIN_REQUIRED", "still logged out")
+
+        state = self.login_state(load)
+        self.guard.record_failure("LOGIN_REQUIRED")
+        state.request_charge_refresh()
+        self.run_worker_once(state.charge)
+        self.assertEqual(observations, [])
+        state.charge.last_error_category = "LOGIN_REQUIRED"
+        state.charge.next_attempt_monotonic = time.monotonic() + 900
+        for _ in range(2):
+            self.assertEqual(state.request_login_check()["state"], "coalesced")
+        self.assertEqual(state.charge.activity()["retryInSeconds"], 0)
+        self.run_worker_once(state.charge)
+        self.run_worker_once(state.charge)
+        self.assertEqual(observations, [("", 0, True), "LOGIN_REQUIRED"])
+        self.assertGreater(self.guard.retry_in_seconds(), 0)
+        self.assertTrue(self.guard.login_required)
+        self.assertFalse(state.charge.login_probe_requested)
+        state.charge.loader = Mock(side_effect=self.recovered_vehicle)
+        state.request_login_check()
+        self.run_worker_once(state.charge)
+        self.assertFalse(self.guard.login_required)
+        self.assertEqual(state.charge.get().soc, 60)
+
+    def recovered_vehicle(self):
+        self.guard.confirm_overview()
+        return VehicleData(soc=60)
+
+    def test_login_check_respects_rest_transport_and_budget_pacing(self):
+        loader = Mock()
+        state = self.login_state(loader)
+        state.rest_mode.paused = True
+        self.assertEqual(state.request_login_check()["reason"], "REST_MODE_PAUSED")
+        self.assertFalse(state.charge.early_refresh_requested)
+        state.rest_mode.paused = False
+        self.guard.record_failure("LOGIN_REQUIRED")
+        state.charge.last_error_category = "BACKGROUND_BUDGET_PACED"
+        state.charge.next_attempt_monotonic = time.monotonic() + 600
+        state.request_login_check()
+        self.run_worker_once(state.charge)
+        loader.assert_not_called()
+        self.assertGreater(state.charge.activity()["retryInSeconds"], 0)
+        state.charge.next_attempt_monotonic = 0
+        self.guard.record_failure("ADB_UNAVAILABLE")
+        state.request_login_check()
+        self.run_worker_once(state.charge)
+        loader.assert_not_called()
+        self.assertTrue(self.guard.login_required)
+        self.assertEqual(self.guard.blocking_reason(), "ADB_UNAVAILABLE")
+
+    def test_signed_in_check_queues_normal_refresh(self):
+        state = self.login_state(Mock(return_value=VehicleData(soc=50)))
+        self.assertTrue(state.request_login_check()["backgroundBackoffPreserved"])
+        self.assertFalse(state.charge.login_probe_requested)
+        self.run_worker_once(state.charge)
+        state.charge.loader.assert_called_once()

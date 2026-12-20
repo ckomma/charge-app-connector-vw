@@ -363,6 +363,20 @@ are rejected during pause with `REST_MODE_PAUSED`; resume first.
 These endpoints never start or stop vehicle charging. See the manual rest-mode
 section in [operations](operations.md) for Home Assistant and evcc behavior.
 
+### `POST /admin/login/check`
+
+After signing in on the connector phone, press **Anmeldung jetzt prüfen**
+in the Home Assistant example or send this request with `X-API-Key`.
+HTTP 202 acknowledges the queue request. Check `/health.loginRequired`
+and `chargeLastSuccessfulAt` for the result. A paused connector reports
+`status: paused`. Repeated requests coalesce with pending or active reads.
+
+When signed out, only the next charge read can skip the login delay.
+Other caches keep waiting. Writes remain blocked until a vehicle overview
+is recognized. Daily budgets, pacing, cooldowns, minimum intervals and
+other backoffs still apply. When already signed in this requests a normal
+early charge refresh. No credentials are entered and no vehicle command is sent.
+
 ### `POST /admin/refresh/charge`
 
 Queues one early charge-cache refresh, intended for a disconnected-to-connected
